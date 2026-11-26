@@ -44,6 +44,13 @@ and `migrate`. Consult `src/common/cli.cpp` for each command's exact arguments
 and result schema. The existing single-game synchronization flow requires
 Steam to be closed; this is separate from live 760 management.
 
+The worker may set `CLOUDREDIRECT_CONFIG_DIR` to an absolute configuration
+directory for CLI operations. It is inherited only by that worker and allows
+hosts and offline fixtures to use their own configuration without changing
+the user's Roaming AppData files. Without it, the usual CloudRedirect
+configuration directory is used. Folder statistics read the configured
+`sync_path`, rather than treating a credential-file path as a folder.
+
 ## Steam760 management interface, version 2
 
 A host must find all four exports and require API version **2** before calling

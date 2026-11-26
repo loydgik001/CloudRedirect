@@ -39,11 +39,20 @@ namespace CloudRedirectCli {
 
 static std::string GetConfigDir() {
 #ifdef _WIN32
+    if (const wchar_t* configured = _wgetenv(L"CLOUDREDIRECT_CONFIG_DIR")) {
+        std::filesystem::path path(configured);
+        return path.is_absolute() ? FileUtil::PathToUtf8(path) + "\\" : "";
+    }
+#else
+    if (const char* configured = getenv("CLOUDREDIRECT_CONFIG_DIR")) {
+        std::filesystem::path path(configured);
+        return path.is_absolute() ? configured + std::string("/") : "";
+    }
+#endif
+#ifdef _WIN32
     wchar_t* appDataPath = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appDataPath))) {
-        int len = WideCharToMultiByte(CP_UTF8, 0, appDataPath, -1, nullptr, 0, nullptr, nullptr);
-        std::string result(len - 1, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, appDataPath, -1, result.data(), len, nullptr, nullptr);
+        std::string result = FileUtil::PathToUtf8(std::filesystem::path(appDataPath));
         CoTaskMemFree(appDataPath);
         return result + "\\CloudRedirect\\";
     }
@@ -57,20 +66,9 @@ static std::string GetTokenPath(const std::string& provider) {
     std::string configDir = GetConfigDir();
     if (configDir.empty()) return "";
 
-    std::string configJson;
     std::string configPath = configDir + "config.json";
-    FILE* f = fopen(configPath.c_str(), "rb");
-    if (f) {
-        fseek(f, 0, SEEK_END);
-        long len = ftell(f);
-        if (len >= 0) {
-            rewind(f);
-            configJson.resize((size_t)len);
-            size_t read = fread(configJson.data(), 1, (size_t)len, f);
-            configJson.resize(read);
-        }
-        fclose(f);
-    }
+    std::ifstream input(FileUtil::Utf8ToPath(configPath), std::ios::binary);
+    std::string configJson((std::istreambuf_iterator<char>(input)), {});
 
     return ResolveProviderTokenPath(configDir, configJson, provider);
 }
@@ -429,9 +427,12 @@ std::string CmdListBlobs(const std::string& provider, const std::string& account
     });
 }
 
+static std::string ReadSyncPath();
+
 // Search cloud for all stats.json files; returns JSON array of {account_id, app_id, content}.
 std::string CmdListAllStats(const std::string& provider) {
-    std::string tokenPath = GetTokenPath(provider);
+    std::string tokenPath = provider == "folder" || provider == "local"
+        ? ReadSyncPath() : GetTokenPath(provider);
     if (tokenPath.empty()) {
         return JsonError("Cannot determine config directory");
     }
@@ -832,15 +833,8 @@ static std::string ReadSyncPath() {
     std::string configDir = GetConfigDir();
     if (configDir.empty()) return "";
 
-    FILE* f = fopen((configDir + "config.json").c_str(), "rb");
-    if (!f) return "";
-    fseek(f, 0, SEEK_END);
-    long len = ftell(f);
-    if (len <= 0) { fclose(f); return ""; }
-    rewind(f);
-    std::string json((size_t)len, '\0');
-    json.resize(fread(json.data(), 1, (size_t)len, f));
-    fclose(f);
+    std::ifstream input(FileUtil::Utf8ToPath(configDir + "config.json"), std::ios::binary);
+    std::string json((std::istreambuf_iterator<char>(input)), {});
 
     Json::Value root = Json::Parse(json);
     if (root.type == Json::Type::Object && root.has("sync_path") &&
