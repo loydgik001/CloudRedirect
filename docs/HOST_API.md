@@ -54,8 +54,10 @@ configuration directory is used. Folder statistics read the configured
 ## Steam760 management interface, version 2
 
 A host must find all four exports and require API version **2** before calling
-`Start`. Earlier local builds export the same operation names with a different
-Start argument list; export names alone are not sufficient to select an ABI.
+`Start`. The version query and complete exports confirm the current interface
+contract. Supported product variants are the upstream original DLL without 760
+management and this modified DLL with the complete current interface. Unreleased
+development DLLs are not compatibility or migration targets.
 
 ```cpp
 uint32_t CR_Steam760GetApiVersion();
@@ -142,6 +144,6 @@ Only the actual installed DLL with version 2 and all three operation exports
 supports this host contract. The selected release repository, a matching
 version string or the presence of a helper are not capability evidence. A host
 must recheck after installation, removal, path changes or external DLL changes.
-Unsupported, older or unprobeable DLLs must hide the 760 route, page, entry and
+The upstream original DLL and failed contract probes must hide the 760 route, page, entry and
 storage option and reject business calls. Do not change an active `steam760`
 provider silently when replacing the DLL.

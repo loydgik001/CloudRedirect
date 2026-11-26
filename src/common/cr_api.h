@@ -84,7 +84,7 @@ enum CR_Steam760Status : int32_t {
 };
 
 // Hosts must check this exact version and all Start/Poll/Release exports
-// before calling Start. Earlier local builds used a different Start signature.
+// before calling Start to confirm the current host interface contract.
 CR_API uint32_t CR_Steam760GetApiVersion(); // 2
 
 // Starts an isolated helper and returns PENDING or a negative status. Never
