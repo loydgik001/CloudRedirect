@@ -214,12 +214,12 @@ std::shared_ptr<std::mutex> AcquireAppSyncMutex(uint32_t accountId, uint32_t app
     return it->second;
 }
 
-// Show an immediate dialog for critical auth failures (token refresh broken).
+// Report critical auth failures (token refresh broken) to the host and log.
 // Guarded by std::once_flag so the user sees it at most once per Steam session.
 static std::once_flag g_authFailureOnce;
 void NotifyAuthFailure(const std::string& providerName) {
     std::call_once(g_authFailureOnce, [&providerName] {
-        CloudWorkQueue::ShowErrorDialog(
+        CloudWorkQueue::ReportError(
             providerName + " authentication failed!\n\n"
             "CloudRedirect cannot refresh your access token.\n"
             "Cloud sync is disabled until this is resolved.\n\n"
@@ -897,7 +897,8 @@ static void PruneStaleConflictCopies(const std::string& localRoot) {
     }
 }
 
-void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider) {
+void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider,
+          CloudWorkQueue::Reporter reporter) {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_localRoot = localRoot;
 #ifdef _WIN32
@@ -939,7 +940,7 @@ void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider
     LegacyMetadataCleanup::PruneLocalLegacyAppMetadata(g_localRoot);
 
     // Start background workers via the work queue module
-    CloudWorkQueue::Init(g_provider.get());
+    CloudWorkQueue::Init(g_provider.get(), std::move(reporter));
 }
 
 void Shutdown() {
@@ -953,7 +954,7 @@ void Shutdown() {
     // Signal CloudWorkQueue workers to drain and exit.
     CloudWorkQueue::SetShuttingDown();
 
-    // Shut down background workers, clear queue, join dialog threads
+    // Shut down background workers and clear the queue
     CloudWorkQueue::Shutdown();
 
     // Wake any thread parked on the foreground-sync gate so it observes

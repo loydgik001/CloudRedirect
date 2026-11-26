@@ -1,59 +1,78 @@
-> **维护声明**：原作者已删除上游仓库（`Selectively11/CloudRedirect`）。本仓库最初作为个人留档保存了上游代码，现由本人基于该存档**自行二次维护**——持续适配 Windows 版本 Steam 更新、修复问题并迭代功能，主分支不再保持上游原样。
->
-> **Maintenance Notice**: The original author has deleted the upstream repository (`Selectively11/CloudRedirect`). This repository was initially kept as a personal archive of the upstream code, and is now independently maintained by me based on that archive—continuously adapting to Windows version Steam updates, fixing issues, and iterating on features. The main branch no longer remains identical to the original upstream.
-
 # CloudRedirect
 
-""Steam Cloud"" for 'lua' games.
+CloudRedirect redirects Steam Cloud save operations to a configured storage
+provider. This fork publishes a Windows core DLL for integration by FlSteamLua
+and other hosts. Configuration, authentication flows, progress and management
+pages belong to the host application.
 
-**This the only official source for CloudRedirect. Any other websites are not operated by me or are otherwise endorsed by this project. At least one of those fake sites was actively distributing malware!**
+The project retains the native providers, save synchronization, AutoCloud,
+statistics, host integration and experimental AppID 760 RPC redirection. The
+original WPF and Qt/QML applications, Flatpak desktop packaging and standalone
+CLI launchers have been removed. The original UI business logic can be read at
+upstream commit `d00e36704873ac580c18b326eadd5a3a35bacfc1` in Git history.
 
-> ****This software is experimental and under active development.**** The underlying techniques are fairly insane. What this software tries to do is nuts to attempt. This software could damage your save files and probably will! It could overwrite your saves, cause weird conflicts, make your saves disappear, make you cry. Back up any saves you care about before using this software.
+This fork follows the archived Selectively11 project and the maintained
+`huanyuejue/CloudRedirect` source. Original MIT license and copyright notices are
+preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
-But it probably won't. It's been very solid for a long time.
+## Releases
 
->****Do not use this if you do not actively want cloud saves for "lua" games. If all you care about is the Steam Cloud error, disable Steam Cloud in properties for that game.****
+Version **2.6.10** release attachments contain only:
 
-## What it does
+- `cloud_redirect.dll`
+- `cloud_redirect.dll.sha256`
 
-First, some back story:
+The checksum uses the conventional `SHA256  cloud_redirect.dll` format. The
+host verifies it before installing the DLL. `cloud760_tool.exe` is built,
+installed, updated and removed by FlSteamLua; it is not part of this plugin's
+release or build. Both source repositories build independently.
 
-Once upon a time, there was a tool called SteamTools. SteamTools supported cloud saving, kind of.
+## Host integration
 
-Later, Valve patched the (sinful) thing SteamTools did to sync saves. Specifically, SteamTools rewrote requests to AppID 760, which is Steam Screenshots. It sent all Steam Cloud requests for non-owned AppIDs there. It did not create prefixes for each individual game, which means that each lua app shared the saves with all others. This can cause saves to conflict if multiple games use the same save file name. This also means that your saves are replicated in the `Steam/Userdata/<steamid>/<appid for lua game>` folder for each lua app.
+Public native declarations are in `src/common/cr_api.h`.
+[Host integration](docs/HOST_API.md) describes notification callbacks, the
+retained `CloudRedirect_CliMain` export and versioned 760 management operations.
 
-It also did not support Steam AutoCloud games at all. It would simply show a fake success message for those games.
+The host writes `%APPDATA%\CloudRedirect\config.json`, manages provider
+credentials and registers the games it handles. Providers include Google Drive,
+OneDrive, Cloudflare R2, S3-compatible storage, a local or mapped folder, WebDAV
+and the experimental Windows `steam760` mode. Keep `auto_update_dll` set to
+`false` when the host manages plugin updates and repository selection.
 
-What _this_ tool does is redirect Steam Cloud requests for games that are injected to Google Drive/OneDrive/a local folder, including AutoCloud games. Everything is native inside the Steam Client, but the actual data is read/written to and from your cloud account. This was much harder to do than just redirecting read/write to an AppID that your account owns, but it was fun to make. It also is less likely to piss off Valve.
+The DLL logs native errors and forwards notifications to an optional host
+callback. Without a callback it only logs them; it does not display dialogs.
+The loopback HTTP server remains part of the native file-transfer core.
 
-## How it works
+### Steam Cloud / AppID 760
 
-CloudRedirect for Windows consists of a C++ DLL and a WPF companion app:
+A host may select `"provider":"steam760"` only after checking the installed
+DLL's supported native interface. Game `264710` and filename `slot1.sav` become
+AppID `760` and `st/264710/slot1.sav`. Different games use separate filename
+namespaces and share the account's actual AppID 760 quota.
 
-1. The companion app is used to copy the DLL to your Steam folder and let the user login to their cloud provider.
-2. The DLL hooks Steam's internal cloud save RPC handlers via ~~vtable interception~~ black magic.
-3. When a lua game attempts to read or write cloud save data, the DLL intercepts the calls and redirects it. If the game is owned, the game uses normal Steam Cloud as expected. If a lua is present that only unlocks DLC, the game will use normal Steam Cloud.
-4. More dark magic occurs. Saves sync. Bytes flow. This all is visible in the Steam UI and looks identical to normal Steam Cloud functionality.
+Native upload, commit, download, delete, upload batches and changelist flows
+are adapted. Changelist adaptation preserves root tokens, timestamps,
+tombstones, change numbers and delta status. Download replies restore the
+original game's AppID. Other-game file details are rejected. Legacy
+`Cloud.EnumerateUserFiles` is rejected for redirected games because its
+pagination cannot produce a complete per-game inventory.
 
-## Supported cloud providers
+A host using `CR_HandleCloudRpc` must also install `CR_InstallVtableHooks` and
+let unhandled Cloud RPCs continue through Steam's transport. The byte-buffer
+interface cannot invoke Steam's yielding transport itself. This mode covers
+save files and does not provide 760 achievement or playtime cloud sync.
 
-- **Google Drive**
-- **OneDrive**
-- **Cloudflare R2**
-- **S3-Compatible** - AWS S3, MinIO, Backblaze B2, Wasabi, DigitalOcean Spaces, and any self-hosted S3 server.
-- **Local folder / mapped drive** - by request of literally one user.
-- **WebDAV** - 通用 WebDAV 服务端（Nextcloud/ownCloud、Alist/OpenList、坚果云、群晖、IIS、Apache mod_dav 等），支持 Basic/Digest/NTLM/Negotiate/Bearer/匿名与自签证书。
-
-With more to come over time. 
+The version-2 760 management interface accepts an explicit helper path. Steam
+must be running and logged in. The helper binds to and verifies AppID 760 in a
+separate process. Native `FileDelete` acceptance is reported as **accepted**;
+it is not a confirmation of permanent deletion on Steam's servers. Live
+retention, conflicts and restoration on another machine require separate
+acceptance testing.
 
 ### WebDAV
 
-通用 WebDAV 支持，不做特定服务端适配；认证覆盖 Basic、Digest、NTLM、Negotiate、Bearer、匿名，传输覆盖 HTTPS、自签证书、内网 HTTP、自定义端口与系统代理。
-
-本仓库只维护 Windows DLL，WebDAV 的配置入口由宿主（Fluent-Steam-Lua）的云存档页写入 `%APPDATA%\CloudRedirect\`：
-
-- `config.json`：`"provider": "webdav"`，`token_path` 指向凭据文件（留空时回退到 `webdav_credentials.json`）。
-- `webdav_credentials.json` 示例：
+The host writes `"provider":"webdav"` and sets `token_path` to its credentials
+file (the default is `webdav_credentials.json`). Example credentials:
 
 ```json
 {
@@ -69,45 +88,34 @@ With more to come over time.
 }
 ```
 
-字段说明：
+Supported authentication includes Basic, Digest, NTLM, Negotiate, Bearer and
+anonymous access. `auto` negotiates after a 401 response. The provider appends
+`CloudRedirect` to the collection unless already present. Paths support UTF-8.
+Self-signed TLS needs `allow_insecure_tls`; explicit HTTP URLs permit plaintext
+and produce a warning. A zero timeout uses the transport default (maximum
+300 seconds). Plaintext credentials are rewritten with Windows DPAPI when first
+read by the DLL. Restart Steam after changing the active provider.
 
-- `url`：目标集合的完整地址（WebDAV 服务器或用户目录）；工具会自动在其下创建 `CloudRedirect` 目录，若 URL 已以 `/CloudRedirect` 结尾则直接使用。
-- `auth`：`basic`（默认，预发送）、`auto`（401 协商，自动选择 Digest/NTLM/Negotiate）、`digest`、`ntlm`、`negotiate`、`bearer`（配合 `bearer_token`）、`none`（匿名）。
-- `key_prefix`：base 下的可选子目录，含空格/中文会自动编码。
-- `allow_insecure_tls`：跳过证书校验（自签服务端）。URL 显式写成 `http://` 时即视为允许明文并记录警告；`allow_insecure_http` 仅为与其它 provider 的配置字段保持一致而保留。
-- `timeout_sec`：单请求超时秒数，0 表示传输层默认值（最大 300）。
-- `extra_headers`：附加请求头，例如 IIS 的 `Translate: f`。
+## Build and test
 
-凭据文件可直接写明文 JSON，DLL 首次读取时会用 DPAPI 加密回写；修改配置后需重启 Steam。部分服务端（如 IIS）需要自行启用 WebDAV 发布并调整请求体大小限制。
+Windows requires Visual Studio 2022 or Build Tools with C++ and CMake 3.20+.
+No .NET, WPF, Qt or adjacent FlSteamLua checkout is required.
 
-## Usage (Windows)
-
-Grab the latest release from the [Releases page](https://github.com/huanyuejue/CloudRedirect/releases).
-
-Run the EXE. Pick your mode - STfixer mode for fixes to ST bugs, CloudRedirect mode for the good stuff. In Setup, hit 'Run All Patches'. Go to the Cloud Provider tab, select your provider. If it is a cloud provider, sign in to it.
-
-That's it. Go launch Steam and watch the magic.
-
-## Building from source (Windows)
-
-### Prerequisites
-
-- Visual Studio 2022 (or Build Tools) with the C++ and .NET 8 workloads
-- CMake 3.20+
-
-### Build
-
-```bash
-cmake -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --target cloud_redirect steam760_rpc_tests steam760_api_tests
+ctest --test-dir build -C Release --output-on-failure
+cmake --install build --config Release --prefix build/package
 ```
 
-This builds both the C++ DLL (`build/Release/cloud_redirect.dll`) and publishes the WPF app (`ui/bin/publish/CloudRedirect.exe`). The DLL is automatically embedded into the executable.
+For a core-only build without test executables, pass `-DBUILD_TESTING=OFF`.
+Install places the DLL under `bin`, the API header under `include/CloudRedirect`
+and the README/license under `share/doc/CloudRedirect`. Release attachments
+remain the DLL and checksum only. Cleanup business parsing and execution tests
+live with FlSteamLua's helper, while this repository tests native RPC rewriting
+and the versioned process API.
 
-Or don't build it? Building Windows apps is pain.
+Linux core sources remain available for native integration. Desktop packaging
+and a standalone Linux launcher are not maintained by this fork.
 
-## Contibuting
-
-CloudRedirect is open source. I welcome PRs. I love PRs.
-
-I don't _love_ downstream forks. You have a right to fork and do what you want, but if you make something useful, if you fix issues...I'd much prefer they be sent upstream! Help me help you! If you identify a problem/add a provider/improve the tool in any way, please consider submitting your changes as a PR, rather than keeping them in a downstream fork.
+See [v2.6.10 release notes](docs/releases/v2.6.10.md).

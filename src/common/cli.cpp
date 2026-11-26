@@ -1277,7 +1277,7 @@ bool IsCliMode(int argc, char** argv) {
 }
 
 static void PrintUsage() {
-    fprintf(stderr, "Usage: cloud_redirect --cli <command> [args...]\n");
+    fprintf(stderr, "Usage: CloudRedirect_CliMain(host, --cli, <command>, [args...])\n");
     fprintf(stderr, "\nCommands:\n");
     fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
@@ -1441,7 +1441,7 @@ int RunCli(int argc, char** argv) {
 
 } // namespace CloudRedirectCli
 
-// Unified C export for CLI launchers (both Windows and Linux)
+// Unified C export for host worker processes (Windows and Linux)
 extern "C"
 #ifdef _WIN32
 __declspec(dllexport)
@@ -1450,6 +1450,6 @@ int CloudRedirect_CliMain(int argc, char** argv) {
     if (CloudRedirectCli::IsCliMode(argc, argv)) {
         return CloudRedirectCli::RunCli(argc, argv);
     }
-    fprintf(stderr, "Usage: cloud_redirect_cli <command> [args...]\n");
+    fprintf(stderr, "Usage: CloudRedirect_CliMain(host, --cli, <command>, [args...])\n");
     return 1;
 }

@@ -21,12 +21,12 @@ struct WorkItem {
     std::chrono::steady_clock::time_point notBefore = std::chrono::steady_clock::time_point{};
 };
 
-// User-visible error reporter (MessageBox in production).
+// Optional host callback for errors; messages are also written to the log.
 using Reporter = std::function<void(const std::string& message)>;
 
 void Init(ICloudProvider* provider);
 
-// Init with custom reporter (nullptr = no-op, tests use this).
+// Init with a host reporter; an empty reporter leaves errors in the log.
 void Init(ICloudProvider* provider, Reporter reporter);
 void Shutdown();
 void SetShuttingDown();
@@ -36,8 +36,8 @@ bool DrainQueueForApp(uint32_t accountId, uint32_t appId);
 bool HasPendingWorkForPrefix(const std::string& prefix);
 void ClearFailedWorkForPrefix(const std::string& prefix);
 
-// Report error via installed reporter.
-void ShowErrorDialog(const std::string& message);
+// Log an error and forward it to the installed host reporter.
+void ReportError(const std::string& message);
 
 // Set the base unit (ms) for exponential retry backoff: delay = unit << (retries-1).
 // Default 1000ms. Tests set 0 for deterministic, fast retries.

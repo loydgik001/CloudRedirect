@@ -2,9 +2,10 @@
 // CLI mode for cloud_redirect - enables the DLL/so to be invoked directly
 // for provider management operations (auth, list apps, etc.)
 //
-// Usage:
-//   Windows: cloud_redirect_cli.exe <command> [args...]
-//   Linux:   cloud_redirect_cli <command> [args...]
+// Host invocation:
+//   CloudRedirect_CliMain(argc, argv), with argv[1] = "--cli".
+// Hosts run this blocking entry point in a worker process and own presentation.
+// No standalone executable is distributed by this project.
 //
 // Commands:
 // Subcommands: auth-status, authenticate, list-remote-apps, delete-remote-app, list-blobs, delete-blobs
@@ -44,7 +45,7 @@ std::string CmdPublishFullManifest(const std::string& provider, const std::strin
 
 } // namespace CloudRedirectCli
 
-// Unified C export for CLI launchers (both Windows and Linux)
+// Unified C export for host worker processes (Windows and Linux)
 extern "C" {
 #ifdef _WIN32
     __declspec(dllexport)

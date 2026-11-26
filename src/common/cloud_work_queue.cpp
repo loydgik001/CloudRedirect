@@ -54,37 +54,6 @@ static std::atomic<int>                  g_retryBackoffUnitMs{1000};
 static Reporter g_reporter;
 static std::atomic<int> g_consecutiveFails{0};
 
-// Default reporter: shows a synchronous MessageBox.
-// Extracted into a named function so Init(provider) can reference it.
-static Reporter MakeDefaultReporter() {
-#ifdef _WIN32
-    return [](const std::string& message) {
-        std::wstring wmsg;
-        int wlen = MultiByteToWideChar(CP_UTF8, 0, message.c_str(),
-                                       static_cast<int>(message.size()), nullptr, 0);
-        if (wlen > 0) {
-            wmsg.resize(static_cast<size_t>(wlen));
-            MultiByteToWideChar(CP_UTF8, 0, message.c_str(),
-                                static_cast<int>(message.size()),
-                                wmsg.data(), wlen);
-        }
-        MessageBoxW(nullptr, wmsg.c_str(),
-                    L"CloudRedirect - Cloud Sync Error",
-                    MB_OK | MB_ICONWARNING | MB_SYSTEMMODAL);
-    };
-#else
-    return [](const std::string& message) {
-        (void)message;
-    };
-#endif
-}
-
-// Lazy-init default reporter for pre-Init error dialogs.
-static void EnsureDefaultReporter() {
-    static std::once_flag once;
-    std::call_once(once, [] { g_reporter = MakeDefaultReporter(); });
-}
-
 // Forward declarations for interdependencies
 static void OnCloudSuccess();
 static void OnCloudFailure(const char* operation, const std::string& path);
@@ -136,8 +105,8 @@ static void PruneRecentUploadFingerprintsLocked(std::chrono::steady_clock::time_
     }
 }
 
-void ShowErrorDialog(const std::string& message) {
-    EnsureDefaultReporter();
+void ReportError(const std::string& message) {
+    LOG("[CloudStorage] %s", message.c_str());
     if (g_reporter) g_reporter(message);
 }
 
@@ -145,7 +114,7 @@ static void OnCloudFailure(const char* operation, const std::string& path) {
     int fails = ++g_consecutiveFails;
     if (fails == FAIL_THRESHOLD) {
         std::string provName = g_provider ? g_provider->Name() : "Cloud";
-        ShowErrorDialog(
+        ReportError(
             provName + " sync error: " + std::string(operation) +
             " has failed " + std::to_string(fails) + " times.\n\n"
             "Your saves may not be syncing to the cloud.\n"
@@ -645,7 +614,7 @@ bool DrainQueueForApp(uint32_t accountId, uint32_t appId) {
 }
 
 void Init(ICloudProvider* provider) {
-    Init(provider, MakeDefaultReporter());
+    Init(provider, {});
 }
 
 void Init(ICloudProvider* provider, Reporter reporter) {
@@ -660,7 +629,7 @@ void Init(ICloudProvider* provider, Reporter reporter) {
     }
 
     g_provider = provider;
-    g_reporter = reporter ? reporter : [](const std::string&) {};
+    g_reporter = std::move(reporter);
     g_shuttingDown.store(false, std::memory_order_seq_cst);
     g_consecutiveFails.store(0, std::memory_order_seq_cst);
     {

@@ -1,15 +1,24 @@
 name: DLL CI Build
 run-name: DLL build ${{ github.sha }}
 
-# 每次 push 到主分支的源码改动时自动构建主 DLL 并上传 artifact，
-# 供快速验证改动是否可编译（release 另走 dll-release.yml 手动触发）。
 on:
   push:
     branches: [ master ]
     paths:
       - 'src/**'
+      - 'test/**'
       - 'CMakeLists.txt'
+      - 'Version.props'
+      - 'README.md'
+      - 'docs/**'
       - 'cmake/**'
+      - '.github/workflows/dll-ci.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'test/**'
+      - 'CMakeLists.txt'
+      - 'Version.props'
       - '.github/workflows/dll-ci.yml'
 
 permissions:
@@ -25,19 +34,23 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -G "Ninja Multi-Config"
 
-      # 仅主 DLL。WPF 前端 / CLI / chain-loader 不在此构建（同 dll-release.yml）。
-      - name: Build cloud_redirect.dll only
-        run: cmake --build build --config Release --target cloud_redirect
+      - name: Build native plugin and Steam760 tests
+        run: cmake --build build --config Release --target cloud_redirect steam760_rpc_tests steam760_api_tests
 
-      - name: Compute SHA256
+      - name: Test Steam760 protocol and native API
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Stage DLL and checksum
         shell: pwsh
         run: |
-          $hash = (Get-FileHash build\Release\cloud_redirect.dll -Algorithm SHA256).Hash
-          "$hash  cloud_redirect.dll" | Out-File build\Release\cloud_redirect.dll.sha256 -Encoding ascii
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath build/Release/cloud_redirect.dll -Destination dist/cloud_redirect.dll
+          $hash = (Get-FileHash -LiteralPath dist/cloud_redirect.dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  cloud_redirect.dll" | Set-Content -LiteralPath dist/cloud_redirect.dll.sha256 -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:
-          name: cloud_redirect-dll-${{ github.sha }}
+          name: cloud_redirect-${{ github.sha }}
           path: |
-            build/Release/cloud_redirect.dll
-            build/Release/cloud_redirect.dll.sha256
+            dist/cloud_redirect.dll
+            dist/cloud_redirect.dll.sha256

@@ -5,6 +5,7 @@
 #include "stats_store.h"
 #include "app_state.h"
 #include "protobuf.h"
+#include "steam760_rpc.h"
 #include "parental_bypass.h"
 #include "steam_kv_injector.h"
 #include "sc_resolver.h"
@@ -366,6 +367,7 @@ static uint8_t* g_recvPktTrampoline = nullptr;      // executable trampoline pag
 static std::atomic<void*> g_cmInterface{nullptr};  // real CCMInterface* (found via CSteamEngine)
 static std::atomic<bool> g_shuttingDown{false};
 static std::atomic<bool> g_cloudSaveOnly{false};    // third-party mode (no SteamTools DLL)
+static std::atomic<bool> g_steam760{false};
 static std::atomic<bool> g_cmInterfaceFound{false}; // whether we've found the real CCMInterface
 static std::thread g_luaSyncThread;                  // deferred lua sync (waits for accountId)
 static std::thread g_startupMetadataThread;          // deferred startup playtime/stats restore
@@ -376,15 +378,8 @@ static std::vector<std::thread> g_bgThreads;
 static CR_NotifyFn g_notifyCallback = nullptr;
 
 static void NotifyUser(int level, const char* title, const char* message) {
-    if (g_notifyCallback) {
-        g_notifyCallback(level, title, message);
-    } else {
-        UINT flags = MB_OK | MB_SETFOREGROUND;
-        if (level == CR_NOTIFY_ERROR) flags |= MB_ICONERROR;
-        else if (level == CR_NOTIFY_WARN) flags |= MB_ICONWARNING;
-        else flags |= MB_ICONINFORMATION;
-        MessageBoxA(nullptr, message, title, flags);
-    }
+    LOG("[Notify:%d] %s: %s", level, title, message);
+    if (g_notifyCallback) g_notifyCallback(level, title, message);
 }
 
 static void ScheduleStartupMetadataSync() {
@@ -516,8 +511,15 @@ static std::unordered_set<uint32_t> g_namespaceApps;
 static std::mutex g_namespaceAppsMutex;
 
 bool IsNamespaceApp(uint32_t appId) {
+    // A redirected wrapper can enter the direct hook while it is yielding.
+    if (appId == Steam760::kAppId && g_steam760.load(std::memory_order_relaxed))
+        return false;
     std::lock_guard<std::mutex> lock(g_namespaceAppsMutex);
     return g_namespaceApps.count(appId) > 0;
+}
+
+bool UsesSteam760() {
+    return g_steam760.load(std::memory_order_relaxed);
 }
 
 static bool HasNamespaceApps() {
@@ -1875,17 +1877,24 @@ const std::string& GetSteamPath() {
 
 // Serialize a protobuf message body object to raw bytes
 // SEH helpers (cannot use __try in functions with C++ objects)
-static uint64_t SEH_ByteSize(void* bodyObj) {
-    if (!bodyObj) return 0;
+static bool SEH_TryByteSize(void* bodyObj, uint64_t* size) {
+    if (!bodyObj) return false;
     __try {
         uintptr_t vtable = *(uintptr_t*)bodyObj;
         using ByteSizeFn = uint64_t(__fastcall*)(void* self);
         ByteSizeFn byteSize = (ByteSizeFn)(*(uintptr_t*)(vtable + 64));
-        return byteSize(bodyObj);
+        *size = byteSize(bodyObj);
+        return true;
     } __except(EXCEPTION_EXECUTE_HANDLER) {
         LOG("[VtHook] EXCEPTION in ByteSize: code=0x%08X", GetExceptionCode());
-        return 0;
+        return false;
     }
+}
+
+static uint64_t SEH_ByteSize(void* bodyObj) {
+    uint64_t size = 0;
+    SEH_TryByteSize(bodyObj, &size);
+    return size;
 }
 
 static ptrdiff_t SEH_SerializeToArray(void* bodyObj, uint8_t* buf, uint64_t expectedSize) {
@@ -1972,6 +1981,155 @@ static bool ParseBytesToBody(void* bodyObj, const uint8_t* data, size_t size) {
     return SEH_ParseFromArray(bodyObj, data, (int)size) != 0;
 }
 
+// Unlike the legacy serializer, distinguish an empty protobuf from a failure.
+// A failed read must never leave an unfiltered 760 inventory looking successful.
+static bool TrySerializeSteam760Body(void* bodyObj, std::vector<uint8_t>& bytes) {
+    uint64_t size = 0;
+    if (!g_serializeToArray || !SEH_TryByteSize(bodyObj, &size) || size > 16 * 1024 * 1024)
+        return false;
+    bytes.resize(static_cast<size_t>(size));
+    if (size == 0) return true;
+    ptrdiff_t written = SEH_SerializeToArray(bodyObj, bytes.data(), size);
+    if (written < 0) return false;
+    bytes.resize(static_cast<size_t>(written));
+    return true;
+}
+
+// A namespace-filtered response may be an empty (but valid) protobuf message.
+static bool ParseSteam760Body(void* bodyObj, const std::vector<uint8_t>& bytes) {
+    static const uint8_t empty = 0;
+    return SEH_ParseFromArray(bodyObj, bytes.empty() ? &empty : bytes.data(),
+                             static_cast<int>(bytes.size())) != 0;
+}
+
+// Steam's yielding transport owns job matching. Each invocation keeps its own
+// request snapshot on the fiber stack, including nested slot-5 -> slot-4 calls.
+class Steam760RequestScope {
+public:
+    Steam760RequestScope(void* body, std::vector<uint8_t> bytes,
+                         void* header, int* flags)
+        : body_(body), bytes_(std::move(bytes)), header_(header), flags_(flags),
+          routing_(flags ? flags[0] : 0) {}
+
+    bool Apply(const std::vector<uint8_t>& rewritten) {
+        std::vector<uint8_t> newHeader;
+        if (header_) {
+            if (!TrySerializeSteam760Body(header_, headerBytes_)) return false;
+            if (!Steam760::RewriteRoutingHeader(headerBytes_, Steam760::kAppId, newHeader))
+                return false;
+        }
+        bodyChanged_ = true;
+        if (!ParseSteam760Body(body_, rewritten)) return false;
+        if (header_ && newHeader != headerBytes_) {
+            headerChanged_ = true;
+            if (!ParseSteam760Body(header_, newHeader)) return false;
+        }
+        if (flags_) {
+            flags_[0] = Steam760::kAppId;
+            flagsChanged_ = true;
+        }
+        return true;
+    }
+
+    bool Restore() {
+        bool restored = true;
+        if (bodyChanged_) {
+            restored = ParseSteam760Body(body_, bytes_);
+            bodyChanged_ = false;
+        }
+        if (headerChanged_) {
+            restored = ParseSteam760Body(header_, headerBytes_) && restored;
+            headerChanged_ = false;
+        }
+        if (flagsChanged_) {
+            flags_[0] = routing_;
+            flagsChanged_ = false;
+        }
+        if (!restored) LOG("[Steam760] Failed to restore original request");
+        return restored;
+    }
+
+    ~Steam760RequestScope() { Restore(); }
+    Steam760RequestScope(const Steam760RequestScope&) = delete;
+    Steam760RequestScope& operator=(const Steam760RequestScope&) = delete;
+
+private:
+    void* body_;
+    std::vector<uint8_t> bytes_;
+    void* header_;
+    std::vector<uint8_t> headerBytes_;
+    int* flags_;
+    int routing_;
+    bool bodyChanged_ = false;
+    bool headerChanged_ = false;
+    bool flagsChanged_ = false;
+};
+
+struct Steam760ResponseObjects {
+    void* body;
+    void* header;
+    bool expected = true;
+};
+
+template <typename OriginalCall, typename ReadResponse>
+static bool ForwardSteam760(const char* method, void* reqBody, void* reqHeader,
+                            int* flags, OriginalCall original, ReadResponse readResponse) {
+    if (!reqBody || !g_serializeToArray || !g_parseFromArray) return original();
+    std::vector<uint8_t> bytes;
+    if (!TrySerializeSteam760Body(reqBody, bytes)) return false;
+    auto request = Steam760::RewriteRequest(method, bytes);
+    if (request.status == Steam760::RewriteStatus::PassThrough ||
+        !IsNamespaceApp(request.originalAppId))
+        return original();
+    if (request.status == Steam760::RewriteStatus::Invalid) {
+        LOG("[Steam760] %s app=%u: request cannot be safely redirected", method, request.originalAppId);
+        return false;
+    }
+
+    Steam760RequestScope scope(reqBody, std::move(bytes), reqHeader, flags);
+    if (!scope.Apply(request.body)) {
+        LOG("[Steam760] %s app=%u: failed to apply request", method, request.originalAppId);
+        return false;
+    }
+    LOG("[Steam760] Forward %s app=%u via 760", method, request.originalAppId);
+    bool result = original();
+    bool restored = scope.Restore();
+    if (!result || !restored) return false;
+
+    // Wrapper responses may acquire their protobuf objects inside original().
+    const auto responseObjects = readResponse();
+    void* respBody = responseObjects.body;
+    void* respHeader = responseObjects.header;
+
+    // Restore routing metadata without altering server EResult or error text.
+    bool serverOk = !flags || flags[3] == kEResultOK;
+    if (respHeader) {
+        std::vector<uint8_t> header;
+        if (!TrySerializeSteam760Body(respHeader, header)) return false;
+        auto fields = PB::Parse(header.data(), header.size());
+        const auto* er = PB::FindField(fields, HDR_ERESULT);
+        // CMsgProtoBufHeader.eresult defaults to Fail (2) when absent.
+        serverOk = er && er->varintVal == kEResultOK;
+        std::vector<uint8_t> rewrittenHeader;
+        if (!Steam760::RewriteRoutingHeader(header, request.originalAppId, rewrittenHeader))
+            return false;
+        if (header != rewrittenHeader && !ParseSteam760Body(respHeader, rewrittenHeader))
+            return false;
+    }
+    if (!serverOk) return result;
+    if (!respBody) return !responseObjects.expected;
+
+    std::vector<uint8_t> response;
+    if (!TrySerializeSteam760Body(respBody, response)) return false;
+    std::vector<uint8_t> rewritten;
+    if (!Steam760::RewriteResponse(method, request.originalAppId, response, rewritten)) {
+        LOG("[Steam760] %s app=%u: response cannot be safely restored", method, request.originalAppId);
+        return false;
+    }
+    if (response != rewritten && !ParseSteam760Body(respBody, rewritten)) return false;
+    return result;
+}
+
 // SEH-safe header field writing
 static bool SEH_WriteResponseHeader(void* respHeader, int32_t eresult = 1) {
     __try {
@@ -2023,7 +2181,10 @@ static bool ProbeWrapperBodyOff(const char* methodName, void* request,
         auto bytes = SerializeBodyToBytes(candidate);
         if (bytes.empty()) continue;
         auto fields = PB::Parse(bytes.data(), bytes.size());
-        if (CloudRpcUtils::ExtractAppId(methodName, fields) == 0) continue;
+        uint32_t appId = UsesSteam760()
+            ? Steam760::RewriteRequest(methodName, bytes).originalAppId
+            : CloudRpcUtils::ExtractAppId(methodName, fields);
+        if (appId == 0) continue;
         g_cpbBodyOff.store(off, std::memory_order_relaxed);
         LOG("[VtHook] CProtoBufMsg layout: body at +0x%X (%zu bytes, probed)", off, bytes.size());
         *outOff = off;
@@ -2125,6 +2286,12 @@ static bool __fastcall ServiceMethodDirectHook(void* thisptr, const char* method
 
     if (strncmp(methodName, "Cloud.", 6) != 0) {
         return g_originalSlot4(thisptr, methodName, requestBody, responseBody, flags);
+    }
+
+    if (UsesSteam760()) {
+        return ForwardSteam760(methodName, requestBody, nullptr, flags,
+            [&] { return g_originalSlot4(thisptr, methodName, requestBody, responseBody, flags); },
+            [&] { return Steam760ResponseObjects{responseBody, nullptr}; });
     }
 
     // Only intercept the RPCs known to use slot 4 directly (zero-alloc check via strcmp)
@@ -2394,6 +2561,20 @@ static bool __fastcall ServiceMethodHook(void* thisptr, const char* methodName,
 
     if (strncmp(methodName, "Cloud.", 6) != 0) {
         return g_originalSlot5(thisptr, methodName, request, response, flags);
+    }
+
+    if (UsesSteam760()) {
+        void* reqBody = nullptr;
+        std::vector<uint8_t> reqBytes;
+        if (g_cpbBodyOff.load(std::memory_order_relaxed) != 0)
+            reqBody = SEH_ReadMsgField(request, bodyOff);
+        else if (!ProbeWrapperBodyOff(methodName, request, &bodyOff, &reqBody, &reqBytes))
+            return g_originalSlot5(thisptr, methodName, request, response, flags);
+        return ForwardSteam760(methodName, reqBody,
+            SEH_ReadMsgField(request, bodyOff - 8), reinterpret_cast<int*>(flags),
+            [&] { return g_originalSlot5(thisptr, methodName, request, response, flags); },
+            [&] { return Steam760ResponseObjects{SEH_ReadMsgField(response, bodyOff),
+                                                 SEH_ReadMsgField(response, bodyOff - 8)}; });
     }
 
     // Check if it's a Cloud RPC we handle (zero-alloc check via strcmp)
@@ -2688,6 +2869,19 @@ static bool __fastcall NotificationWrapperHook(void* thisptr, const char* method
         return g_originalSlot8(thisptr, methodName, request);
     }
 
+    if (UsesSteam760()) {
+        uint32_t off = bodyOff;
+        void* body = nullptr;
+        std::vector<uint8_t> bytes;
+        if (g_cpbBodyOff.load(std::memory_order_relaxed) != 0)
+            body = SEH_ReadMsgField(request, off);
+        else if (!ProbeWrapperBodyOff(methodName, request, &off, &body, &bytes))
+            return g_originalSlot8(thisptr, methodName, request);
+        return ForwardSteam760(methodName, body, SEH_ReadMsgField(request, off - 8), nullptr,
+            [&] { return g_originalSlot8(thisptr, methodName, request); },
+            [] { return Steam760ResponseObjects{nullptr, nullptr, false}; });
+    }
+
     if (!request) {
         LOG("[VtHook-Notif] %s: null request, passing through", methodName);
         return g_originalSlot8(thisptr, methodName, request);
@@ -2785,6 +2979,12 @@ static bool __fastcall NotificationDirectHook(void* thisptr, const char* methodN
     // Only intercept Cloud.* notifications
     if (strncmp(methodName, "Cloud.", 6) != 0) {
         return g_originalSlot7(thisptr, methodName, bodyObj, flags);
+    }
+
+    if (UsesSteam760()) {
+        return ForwardSteam760(methodName, bodyObj, nullptr, flags,
+            [&] { return g_originalSlot7(thisptr, methodName, bodyObj, flags); },
+            [] { return Steam760ResponseObjects{nullptr, nullptr, false}; });
     }
 
     uint32_t realAppId = CheckNotificationNamespaceApp(methodName, bodyObj);
@@ -2960,7 +3160,7 @@ static uintptr_t ResolveServiceTransportVtableViaRtti(uintptr_t scBase) {
     return vtEa;
 }
 
-// One-shot warning when the vtable hook can't be installed; modal dialog on detached thread.
+// Notify the host once when the vtable hook cannot be installed.
 static std::atomic<bool> g_vtableHookFailureNotified{false};
 static void RefuseVtableHook(const char* reasonFmt, ...) {
     char reason[512];
@@ -2992,18 +3192,8 @@ static void RefuseVtableHook(const char* reasonFmt, ...) {
             "Reason: %s",
             reason);
     }
-    std::string msgStr(msg);
-    std::thread t([msgStr]() {
-        if (g_shuttingDown.load(std::memory_order_acquire)) return;
-        MessageBoxA(nullptr, msgStr.c_str(),
-            "CloudRedirect -- Incompatible Steam Update",
-            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
-    });
-    std::lock_guard<std::mutex> lock(g_bgThreadsMutex);
-    if (g_shuttingDown.load(std::memory_order_acquire)) {
-        t.detach();
-    } else {
-        g_bgThreads.push_back(std::move(t));
+    if (!g_shuttingDown.load(std::memory_order_acquire)) {
+        NotifyUser(CR_NOTIFY_WARN, "CloudRedirect -- Incompatible Steam Update", msg);
     }
 }
 
@@ -4927,16 +5117,19 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         std::string providerName = cfg["provider"].str();
         std::string providerKey = providerName;
         for (auto& c : providerKey) c = (char)tolower((unsigned char)c);
+        g_steam760.store(providerKey == "steam760", std::memory_order_relaxed);
         std::string tokenPath = cfg["token_path"].str();
         // 宿主可能只写 provider + token_paths（或依赖约定文件名），
         // 这里按 CLI 相同的规则回退解析，避免因 token_path 缺失退回纯本地模式。
-        if (tokenPath.empty() && providerKey != "folder" && providerKey != "local") {
+        if (tokenPath.empty() && providerKey != "folder" && providerKey != "local" && !UsesSteam760()) {
             size_t sep = configPath.find_last_of("\\/");
             std::string cfgDir = (sep == std::string::npos) ? "" : configPath.substr(0, sep + 1);
             tokenPath = ResolveProviderTokenPath(cfgDir, configStr, providerKey);
         }
 
-        if (!providerKey.empty() && providerKey != "local") {
+        if (UsesSteam760()) {
+            LOG("[Steam760] Native Steam Cloud forwarding enabled; shared AppID 760 quota, st/<appId>/ namespace");
+        } else if (!providerKey.empty() && providerKey != "local") {
             provider = CreateCloudProvider(providerName);
             if (provider) {
                 std::string initPath = tokenPath;
@@ -5039,7 +5232,13 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         LOG("[NS] No config.json at %s -- local-only mode", configPath.c_str());
     }
 
-    CloudStorage::Init(cloudRoot, std::move(provider));
+    CloudStorage::Init(cloudRoot, std::move(provider),
+        [](const std::string& message) {
+            if (g_notifyCallback) {
+                g_notifyCallback(CR_NOTIFY_ERROR, "CloudRedirect -- Cloud Sync Error",
+                                 message.c_str());
+            }
+        });
     g_startupMetadataScheduled.store(false);
 
     // Native stats / playtime store (cloud-backed). Must come after CloudStorage.
@@ -6850,6 +7049,10 @@ bool OnSendPkt(void* thisptr, const uint8_t* data, uint32_t size) {
     auto methodSv = PB::GetString(pkt.header, HDR_TARGET_JOB_NAME);
     if (methodSv.empty()) return false;
 
+    // Steam760 is handled by the yielding vtable transport. Never synthesize a
+    // local provider response if an RPC escaped those hooks.
+    if (UsesSteam760() && methodSv.starts_with("Cloud.")) return false;
+
     // Fast early-out: only care about Cloud.* methods (zero-alloc via string_view)
     bool isCloudMethod = (methodSv.size() >= 6 && methodSv.substr(0, 6) == "Cloud.");
 
@@ -7328,7 +7531,7 @@ static void ShutdownImpl() {
     JoinThreadWithTimeout(g_luaSyncThread, 5000, "g_luaSyncThread");
     JoinThreadWithTimeout(g_startupMetadataThread, 5000, "g_startupMetadataThread");
 
-    // Background threads (exit-sync uploads, MessageBox) don't poll
+    // Background threads (exit-sync uploads) do not poll
     // g_shuttingDown mid-flight; bounded-join to keep shutdown responsive.
     {
         std::vector<std::thread> threads;

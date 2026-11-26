@@ -12,6 +12,7 @@
 #include "log.h"
 #include "file_util.h"
 #include "http_server.h"
+#include "steam760_api_internal.h"
 
 #include <atomic>
 #include <mutex>
@@ -68,6 +69,11 @@ bool CR_HandleCloudRpc(const char* method, uint32_t appId,
     if (!g_crInitDone.load(std::memory_order_acquire)) return false;
     if (!method || !respBuf) return false;
     if (!reqBody && reqLen > 0) return false;
+
+    // The host must let these requests reach the installed Steam vtable hooks.
+    // The byte-buffer API cannot invoke Steam's original yielding transport.
+    if (CloudIntercept::UsesSteam760() && strncmp(method, "Cloud.", 6) == 0)
+        return false;
 
     if (!CloudIntercept::IsNamespaceApp(appId)) return false;
 
@@ -182,6 +188,7 @@ void CR_DrainPlaytimeUpdates(void) {
 }
 
 void CR_Shutdown(void) {
+    Steam760Jobs::Shutdown();
     if (g_crInitDone.load(std::memory_order_acquire)) {
         LOG("[CR_API] Shutdown requested");
         CloudIntercept::Shutdown();

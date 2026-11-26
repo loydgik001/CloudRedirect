@@ -23,6 +23,7 @@ struct CNetPacket {
 // RecvPkt takes only 2 params: (thisptr, CNetPacket*)
 using RecvPktFn = int64_t(__fastcall*)(void* thisptr, CNetPacket* pkt);
 
+// Notifications are logged and forwarded to the optional host callback.
 void Init(const std::string& steamPath, bool cloudSaveOnly = false,
           CR_NotifyFn notifyCallback = nullptr);
 
@@ -56,6 +57,8 @@ const std::string& GetSteamPath();
 void AddNamespaceApp(uint32_t appId);
 void RemoveNamespaceApp(uint32_t appId);
 bool IsNamespaceApp(uint32_t appId);
+// Steam760 forwards Cloud RPCs through Steam, rather than the blob provider API.
+bool UsesSteam760();
 // outAdded/outRemoved may be null.
 void SetNamespaceApps(const uint32_t* appIds, uint32_t count,
                       size_t* outAdded, size_t* outRemoved);

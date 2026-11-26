@@ -17,7 +17,8 @@ namespace CloudStorage {
 
 struct CloudAppState; // defined in app_state.h
 
-void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider);
+void Init(const std::string& localRoot, std::unique_ptr<ICloudProvider> provider,
+          CloudWorkQueue::Reporter reporter = {});
 void Shutdown();
 bool IsCloudActive();
 
