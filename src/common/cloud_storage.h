@@ -101,7 +101,8 @@ bool DownloadCloudMetadataWithLegacyFallback(uint32_t accountId, uint32_t appId,
     std::vector<uint8_t>& outData, bool* outUsedLegacy = nullptr);
 enum class MetadataFetch { Ok, Missing, Error };
 MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
-    const char* canonicalName, std::vector<uint8_t>& outData);
+    const char* canonicalName, std::vector<uint8_t>& outData,
+    bool forceRefresh = false);
 // Download the first-format per-app playtime blob (account-scope
 // <acct>/0/blobs/Playtime/<appId>.bin). False if absent/unavailable. Migration-only.
 bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,

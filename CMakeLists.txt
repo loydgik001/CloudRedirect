@@ -111,6 +111,7 @@ if(WIN32)
         src/platform/win/dllmain.cpp
         src/platform/win/cr_api.cpp
         src/platform/win/steam760_api.cpp
+        src/providers/steam760_provider.cpp
         src/platform/win/cloud_intercept.cpp
         src/platform/win/sig_scanner.cpp
         src/platform/win/sc_resolver.cpp
@@ -244,6 +245,22 @@ if(BUILD_TESTING)
         target_link_libraries(steam760_api_tests PRIVATE Ole32)
         add_test(NAME steam760_api_tests COMMAND steam760_api_tests)
         set_tests_properties(steam760_api_tests PROPERTIES TIMEOUT 30)
+        add_executable(steam760_provider_tests
+            test/steam760_provider_tests.cpp
+            src/providers/steam760_provider.cpp
+            src/platform/win/steam760_api.cpp
+            src/platform/win/platform_win.cpp
+            src/platform/win/log.cpp
+            src/common/stats_store.cpp
+            src/common/metadata_sync.cpp
+            src/common/vdf.cpp
+            src/common/json.cpp
+        )
+        target_include_directories(steam760_provider_tests PRIVATE src/common src/providers src/platform/win)
+        target_compile_definitions(steam760_provider_tests PRIVATE CR_API_STATIC CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_link_libraries(steam760_provider_tests PRIVATE Ole32 Crypt32 Shell32 Advapi32)
+        add_test(NAME steam760_provider_tests COMMAND steam760_provider_tests)
+        set_tests_properties(steam760_provider_tests PROPERTIES TIMEOUT 30)
         find_package(Python3 COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
             add_test(NAME cli_host_tests COMMAND "${Python3_EXECUTABLE}"

@@ -5128,6 +5128,11 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         }
 
         if (UsesSteam760()) {
+            provider = CreateCloudProvider("steam760");
+            if (!provider->Init(configPath)) {
+                LOG("[Steam760] Metadata provider unavailable: configure steam_path and steam760_helper_path");
+                provider.reset();
+            }
             LOG("[Steam760] Native Steam Cloud forwarding enabled; shared AppID 760 quota, st/<appId>/ namespace");
         } else if (!providerKey.empty() && providerKey != "local") {
             provider = CreateCloudProvider(providerName);
@@ -5281,12 +5286,21 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             // Read the current account blob as the merge base.
             Json::Value root = Json::Object();
             std::vector<uint8_t> cur;
-            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                    nullptr, cur) && !cur.empty()) {
+            const auto fetch = CloudStorage::FetchCloudMetadataStatus(
+                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur,
+                /*forceRefresh=*/true);
+            if (fetch == CloudStorage::MetadataFetch::Error) {
+                LOG("[Stats] Cloud merge base unavailable; preserving remote account data");
+                return;
+            }
+            if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
                 Json::Value parsed = Json::Parse(
                     std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
-                if (parsed.type == Json::Type::Object) root = std::move(parsed);
+                if (parsed.type != Json::Type::Object) {
+                    LOG("[Stats] Invalid cloud account blob; preserving remote account data");
+                    return;
+                }
+                root = std::move(parsed);
             }
 
             // Consume apps that were intentionally reset -- these must replace

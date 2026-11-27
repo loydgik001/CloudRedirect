@@ -26,6 +26,7 @@
 #include <unordered_set>
 #ifdef _WIN32
 #include <Windows.h>
+#include "steam760_provider.h"
 #endif
 
 using CloudIntercept::kManifestFilename;
@@ -651,7 +652,8 @@ bool DownloadCloudMetadataWithLegacyFallback(uint32_t accountId, uint32_t appId,
 
 MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
                                        const char* canonicalName,
-                                       std::vector<uint8_t>& outData) {
+                                       std::vector<uint8_t>& outData,
+                                       bool forceRefresh) {
     outData.clear();
     if (!g_provider || !g_provider->IsAuthenticated()) return MetadataFetch::Error;
 
@@ -660,7 +662,7 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
         std::string_view(canonicalName) != kCNFilename &&
         std::string_view(canonicalName) != kManifestFilename;
 
-    if (cacheableMissing && IsKnownMissingMetadataPath(canonicalPath))
+    if (!forceRefresh && cacheableMissing && IsKnownMissingMetadataPath(canonicalPath))
         return MetadataFetch::Missing;
 
     if (g_provider->Download(canonicalPath, outData)) {
@@ -3140,7 +3142,8 @@ std::vector<uint32_t> SyncAllFromCloud(uint32_t accountId) {
 } // namespace CloudStorage
 
 // Factory implementation (declared in cloud_provider.h)
-std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
+std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name,
+                                                 CloudProviderView view) {
     // case-insensitive compare
     std::string lower = name;
     for (auto& c : lower) c = (char)tolower((unsigned char)c);
@@ -3148,6 +3151,9 @@ std::unique_ptr<ICloudProvider> CreateCloudProvider(const std::string& name) {
     if (lower == "local" || lower == "folder") {
         return std::make_unique<LocalDiskProvider>();
     }
+#ifdef _WIN32
+    if (lower == "steam760") return std::make_unique<Steam760Provider>(view);
+#endif
     // R2 and generic S3 use static access-key credentials with per-request
     // SigV4 signing, not OAuth token refresh, so they need no auth-failure
     // callback. R2 is the Cloudflare-specialized subclass of S3Provider.
@@ -3209,6 +3215,9 @@ std::string ResolveProviderTokenPath(const std::string& configDir,
     // 而配置文件里的 provider 与 token_paths 键统一写小写。
     std::string p = provider;
     for (auto& c : p) c = (char)tolower((unsigned char)c);
+
+    // Steam760 uses the logged-in Steam user rather than a credential file.
+    if (p == "steam760") return configDir + "config.json";
 
     const std::string conventionPath = configDir + ConventionTokenFile(p);
 

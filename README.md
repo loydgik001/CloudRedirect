@@ -17,7 +17,7 @@ preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
 ## Releases
 
-Version **2.6.10** release attachments contain only:
+Version **2.6.11** release attachments contain only:
 
 - `cloud_redirect.dll`
 - `cloud_redirect.dll.sha256`
@@ -59,8 +59,13 @@ pagination cannot produce a complete per-game inventory.
 
 A host using `CR_HandleCloudRpc` must also install `CR_InstallVtableHooks` and
 let unhandled Cloud RPCs continue through Steam's transport. The byte-buffer
-interface cannot invoke Steam's yielding transport itself. This mode covers
-save files and does not provide 760 achievement or playtime cloud sync.
+interface cannot invoke Steam's yielding transport itself. Achievements,
+statistics and playtime use a metadata cloud provider backed by the host's
+760 helper. Its account blob lives at `cr/<accountId>/0/stats.json`, separate
+from native game saves. Configure absolute `steam_path` and
+`steam760_helper_path` values; both paths may differ from the DLL directory.
+The current modified DLL includes this provider with the complete API-v2
+contract, without a separate intermediate-build compatibility path.
 
 The version-2 760 management interface accepts an explicit helper path. Steam
 must be running and logged in. The helper binds to and verifies AppID 760 in a
@@ -103,7 +108,7 @@ No .NET, WPF, Qt or adjacent FlSteamLua checkout is required.
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release --target cloud_redirect steam760_rpc_tests steam760_api_tests
+cmake --build build --config Release --target cloud_redirect steam760_rpc_tests steam760_api_tests steam760_provider_tests
 ctest --test-dir build -C Release --output-on-failure
 cmake --install build --config Release --prefix build/package
 ```
@@ -118,4 +123,4 @@ and the versioned process API.
 Linux core sources remain available for native integration. Desktop packaging
 and a standalone Linux launcher are not maintained by this fork.
 
-See [v2.6.10 release notes](docs/releases/v2.6.10.md).
+See [v2.6.11 release notes](docs/releases/v2.6.11.md).

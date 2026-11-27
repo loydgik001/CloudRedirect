@@ -147,3 +147,95 @@ must recheck after installation, removal, path changes or external DLL changes.
 The upstream original DLL and failed contract probes must hide the 760 route, page, entry and
 storage option and reject business calls. Do not change an active `steam760`
 provider silently when replacing the DLL.
+
+## Steam760 metadata provider
+
+The complete current Windows 760 implementation includes an `ICloudProvider`
+for CloudRedirect's own metadata. It uses the host's helper and the same API-v2
+process adapter; there is no intermediate-DLL compatibility path or independent
+metadata API version. Hosts write absolute UTF-8 `steam_path` and
+`steam760_helper_path` values in `config.json`. `provider:"steam760"` selects it
+for metadata while game Cloud RPCs continue to use native Steam forwarding.
+
+Logical provider keys map to `cr/<accountId>/<appId>/<file>` in AppID 760.
+The consolidated achievements/statistics/playtime blob is
+`cr/<accountId>/0/stats.json`; normal game files stay under `st/<gameAppId>/`.
+The existing account merge combines achievement unlocks and per-device playtime
+before upload. `list-all-stats steam760` reads the same provider in a host CLI
+worker. Steam must be running and logged in; cloud-disabled and account-mismatch
+results fail without reporting an empty successful synchronization.
+
+The helper supports these storage requests in addition to management commands:
+
+```json
+{"operation":"storage-list","path":""}
+{"operation":"storage-exists","path":"123/0/stats.json"}
+{"operation":"storage-read","path":"123/0/stats.json","local_file":"D:\\temp\\payload.bin"}
+{"operation":"storage-write","path":"123/0/stats.json","local_file":"D:\\temp\\payload.bin"}
+{"operation":"storage-delete","path":"123/0/stats.json"}
+```
+
+`path` is a relative provider key; non-list requests require an account, app and
+filename. The helper checks that the account is the currently signed-in Steam
+user. Listing is limited to that user's `cr/` namespace. Binary transfers use
+separate temporary files (up to 64 MiB) without increasing the 4 MiB JSON request
+limit. A successful write includes native acceptance and identical local readback;
+Steam owns server upload and synchronization, which requires separate live
+cross-machine verification.
+
+## Common provider file interface
+
+`steam760` is registered in `CreateCloudProvider`, alongside folder, WebDAV,
+S3/R2, Google Drive and OneDrive. Hosts use the same `ICloudProvider` file
+operations. `CloudProviderView::Repository` remains the default for native
+CloudRedirect metadata and statistics; `CloudProviderView::Files` exposes game
+files for host management. Ordinary repository providers retain their existing
+layout in either view.
+
+For the Steam760 file view, logical keys are
+`<accountId>/<gameAppId>/<relative filename>`. The provider converts these keys
+to `st/<gameAppId>/<relative filename>` and verifies the signed-in account on
+every operation. Hosts must not implement this mapping. Listings exclude `cr/`,
+screenshots and other non-game namespaces. Empty account/game directories are
+virtual: removing one succeeds only after a complete, account-checked listing
+confirms no files remain. File reads and writes preserve binary bytes and use
+the explicit host helper path.
+
+The DLL's `CloudRedirect_CliMain` exposes the same interface to process hosts:
+
+```text
+provider-info <provider>
+provider-files <provider> <absolute-init-path> <absolute-request-file>
+```
+
+`provider-info` reports `success`, `provider`, `layout` (`repository` or `files`)
+and `requires_steam_session`. It does not initialize the provider or contact
+Steam. `provider-files` initializes the selected provider using the supplied
+path. For `steam760`, this is a JSON configuration with the host's absolute
+`steam_path` and `steam760_helper_path`; for `folder`, it is the storage root.
+
+The request is one strict UTF-8 JSON object with unique string fields:
+
+```json
+{"operation":"list","path":"123/12"}
+{"operation":"read","path":"123/12/slot.sav","payload_path":"D:/temp/payload.bin"}
+{"operation":"write","path":"123/12/slot.sav","payload_path":"D:/temp/payload.bin"}
+{"operation":"check","path":"123/12/slot.sav"}
+{"operation":"delete","path":"123/12/slot.sav"}
+```
+
+Requests are limited to 4 MiB and binary payloads to 64 MiB. `payload_path` is
+required only for read/write and must be absolute. Logical paths use forward
+slashes without traversal or empty segments; only list accepts an empty path.
+All responses include the provider's layout and session requirement. Lists
+return `complete`, flat recursive `entries` with `path`, `size`, Unix-second
+`modified_time`, and `identity` for the observed session account, even when no
+game files exist. Reads/writes return `size`, check returns `exists`, and delete
+returns `accepted`. Errors return `success:false`, `error` and a nonzero CLI exit.
+Binary bytes never appear in JSON or stdout.
+
+A host can use this contract for common browsing, file details, export, backup
+and restore. Repository-only operations that require manifests, change numbers
+or content-addressed blobs apply only when `layout` is `repository`. A provider
+requiring a Steam session must remain running and signed in during its remote
+operations. Delete acceptance retains the native meaning described above.
