@@ -1,15 +1,13 @@
 #pragma once
 
 #include "cloud_provider.h"
-#include "json.h"
+#include "steam760_client.h"
 
 #include <atomic>
-#include <mutex>
-#include <unordered_set>
 
-// Game-save forwarding keeps st/<appId>/ unchanged. CloudRedirect's own
+// Game files use st/<appId>/ names. CloudRedirect's own
 // metadata uses cr/<accountId>/<appId>/... in the same AppID 760 storage.
-// Steam IPC stays in the host-supplied helper.
+// Cloud transfer runs in the DLL through its own active Steam connection.
 class Steam760Provider final : public ICloudProvider {
 public:
     explicit Steam760Provider(CloudProviderView view = CloudProviderView::Repository)
@@ -36,13 +34,9 @@ public:
                      bool* outComplete = nullptr) override;
 
 private:
-    bool Run(Json::Value request, Json::Value& result);
-    bool ListFiles(const std::string& prefix, std::vector<FileInfo>& outFiles,
-                   bool* outComplete);
+    std::string NativePath(const std::string& path) const;
     CloudProviderView view_;
-    std::string steamPath_, helperPath_;
+    std::string steamPath_;
     std::atomic<bool> initialized_{false};
     std::atomic<uint32_t> account_{0};
-    std::mutex mutex_;
-    std::unordered_set<uint64_t> operations_;
 };

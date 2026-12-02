@@ -13,6 +13,7 @@
 #include "file_util.h"
 #include "http_server.h"
 #include "steam760_api_internal.h"
+#include "steam760_runtime.h"
 
 #include <atomic>
 #include <mutex>
@@ -70,11 +71,6 @@ bool CR_HandleCloudRpc(const char* method, uint32_t appId,
     if (!method || !respBuf) return false;
     if (!reqBody && reqLen > 0) return false;
 
-    // The host must let these requests reach the installed Steam vtable hooks.
-    // The byte-buffer API cannot invoke Steam's original yielding transport.
-    if (CloudIntercept::UsesSteam760() && strncmp(method, "Cloud.", 6) == 0)
-        return false;
-
     if (!CloudIntercept::IsNamespaceApp(appId)) return false;
 
     if (accountId != 0 && CloudIntercept::GetAccountId() == 0) {
@@ -87,7 +83,9 @@ bool CR_HandleCloudRpc(const char* method, uint32_t appId,
     using namespace CloudIntercept;
     std::optional<RpcResult> result;
 
-    if (strcmp(method, RPC_GET_CHANGELIST) == 0)       result = HandleGetChangelist(appId, fields);
+    if (UsesSteam760() && strncmp(method, "Cloud.", 6) == 0)
+        result = Steam760Runtime::Handle(method, appId, accountId, fields);
+    else if (strcmp(method, RPC_GET_CHANGELIST) == 0)  result = HandleGetChangelist(appId, fields);
     else if (strcmp(method, RPC_LAUNCH_INTENT) == 0)   result = HandleLaunchIntent(appId, fields);
     else if (strcmp(method, RPC_SUSPEND_SESSION) == 0)  result = HandleSuspendSession(appId, fields);
     else if (strcmp(method, RPC_RESUME_SESSION) == 0)   result = HandleResumeSession(appId, fields);

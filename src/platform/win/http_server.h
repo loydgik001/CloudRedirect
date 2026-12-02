@@ -29,6 +29,10 @@ uint64_t GetBlobSize(uint32_t accountId, uint32_t appId, const std::string& file
 // read a stored blob into memory. returns empty vector if not found.
 std::vector<uint8_t> ReadBlob(uint32_t accountId, uint32_t appId, const std::string& filename);
 
+// Store a downloaded payload for the game's local HTTP request.
+bool WriteBlob(uint32_t accountId, uint32_t appId, const std::string& filename,
+               const std::vector<uint8_t>& bytes);
+
 // delete a stored blob. returns true if it existed and was removed.
 bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename);
 

@@ -57,7 +57,7 @@ const std::string& GetSteamPath();
 void AddNamespaceApp(uint32_t appId);
 void RemoveNamespaceApp(uint32_t appId);
 bool IsNamespaceApp(uint32_t appId);
-// Steam760 forwards Cloud RPCs through Steam, rather than the blob provider API.
+// Steam760 uses the DLL's active Steam/HTTP runtime for Cloud RPCs.
 bool UsesSteam760();
 // outAdded/outRemoved may be null.
 void SetNamespaceApps(const uint32_t* appIds, uint32_t count,

@@ -107,11 +107,21 @@ set(PROVIDER_SOURCES
 )
 
 if(WIN32)
+    enable_language(RC)
+    string(REGEX MATCH "<ReleaseVersion>([^<]+)</ReleaseVersion>" _ "${VERSION_PROPS_CONTENT}")
+    string(REPLACE "." "," CR_WINDOWS_FILE_VERSION "${CMAKE_MATCH_1}")
+    string(REGEX MATCH "<WindowsRevision>([0-9]+)</WindowsRevision>" _ "${VERSION_PROPS_CONTENT}")
+    string(APPEND CR_WINDOWS_FILE_VERSION ",${CMAKE_MATCH_1}")
+    configure_file(src/platform/win/cloud_redirect.rc.in
+        "${CMAKE_CURRENT_BINARY_DIR}/cloud_redirect.rc" @ONLY)
     set(PLATFORM_SOURCES
+        "${CMAKE_CURRENT_BINARY_DIR}/cloud_redirect.rc"
         src/platform/win/dllmain.cpp
         src/platform/win/cr_api.cpp
         src/platform/win/steam760_api.cpp
         src/providers/steam760_provider.cpp
+        src/providers/steam760_client.cpp
+        src/platform/win/steam760_runtime.cpp
         src/platform/win/cloud_intercept.cpp
         src/platform/win/sig_scanner.cpp
         src/platform/win/sc_resolver.cpp
@@ -165,7 +175,7 @@ target_compile_definitions(cloud_redirect PRIVATE
 if(WIN32)
     target_include_directories(cloud_redirect PRIVATE src/platform/win)
     target_link_libraries(cloud_redirect PRIVATE
-        Shlwapi Advapi32 ws2_32 winhttp Crypt32 Shell32 Ole32 Psapi
+        Shlwapi Advapi32 ws2_32 winhttp bcrypt Crypt32 Shell32 Ole32 Psapi
     )
 else()
     target_include_directories(cloud_redirect PRIVATE src/platform/linux)
@@ -248,7 +258,8 @@ if(BUILD_TESTING)
         add_executable(steam760_provider_tests
             test/steam760_provider_tests.cpp
             src/providers/steam760_provider.cpp
-            src/platform/win/steam760_api.cpp
+            src/providers/steam760_client.cpp
+            src/common/coop_yield.cpp
             src/platform/win/platform_win.cpp
             src/platform/win/log.cpp
             src/common/stats_store.cpp
@@ -258,11 +269,38 @@ if(BUILD_TESTING)
         )
         target_include_directories(steam760_provider_tests PRIVATE src/common src/providers src/platform/win)
         target_compile_definitions(steam760_provider_tests PRIVATE CR_API_STATIC CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
-        target_link_libraries(steam760_provider_tests PRIVATE Ole32 Crypt32 Shell32 Advapi32)
-        add_test(NAME steam760_provider_tests COMMAND steam760_provider_tests)
-        set_tests_properties(steam760_provider_tests PROPERTIES TIMEOUT 30)
+        target_link_libraries(steam760_provider_tests PRIVATE Ole32 Crypt32 Shell32 Advapi32 winhttp bcrypt)
+        add_executable(steam760_runtime_tests
+            test/steam760_runtime_tests.cpp
+            src/platform/win/steam760_runtime.cpp
+            src/providers/steam760_client.cpp
+            src/common/protobuf.cpp
+            src/common/steam760_rpc.cpp
+            src/common/coop_yield.cpp
+            src/platform/win/http_server.cpp
+            src/platform/win/http_util.cpp
+            src/platform/win/platform_win.cpp
+            src/common/miniz.c
+            src/common/miniz_tdef.c
+            src/common/miniz_tinfl.c
+            src/common/miniz_zip.c
+        )
+        target_include_directories(steam760_runtime_tests PRIVATE src/common src/providers src/platform/win)
+        target_compile_definitions(steam760_runtime_tests PRIVATE MINIZ_NO_STDIO)
+        target_link_libraries(steam760_runtime_tests PRIVATE winhttp bcrypt ws2_32 iphlpapi Crypt32 Shell32 Advapi32)
         find_package(Python3 COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            add_library(steam760_client_fixture SHARED test/steam760_client_fixture.cpp)
+            target_compile_definitions(steam760_client_fixture PRIVATE NOMINMAX UNICODE _UNICODE)
+            target_link_libraries(steam760_client_fixture PRIVATE bcrypt)
+            add_test(NAME steam760_provider_tests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/test/steam760_native_protocol_test.py"
+                "$<TARGET_FILE:steam760_provider_tests>" "$<TARGET_FILE:steam760_client_fixture>")
+            set_tests_properties(steam760_provider_tests PROPERTIES TIMEOUT 100)
+            add_test(NAME steam760_runtime_tests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/test/steam760_native_protocol_test.py"
+                "$<TARGET_FILE:steam760_runtime_tests>" "$<TARGET_FILE:steam760_client_fixture>" --mode runtime)
+            set_tests_properties(steam760_runtime_tests PROPERTIES TIMEOUT 100)
             add_test(NAME cli_host_tests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/test/cli_host_tests.py" "$<TARGET_FILE:cloud_redirect>")
             set_tests_properties(cli_host_tests PROPERTIES TIMEOUT 25)

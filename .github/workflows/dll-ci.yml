@@ -35,7 +35,7 @@ jobs:
         run: cmake -S . -B build -G "Ninja Multi-Config"
 
       - name: Build native plugin and Steam760 tests
-        run: cmake --build build --config Release --target cloud_redirect steam760_rpc_tests steam760_api_tests
+        run: cmake --build build --config Release --parallel 2
 
       - name: Test Steam760 protocol and native API
         run: ctest --test-dir build -C Release --output-on-failure

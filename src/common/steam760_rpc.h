@@ -5,9 +5,8 @@
 #include <string_view>
 #include <vector>
 
-// Steam Cloud RPC wire adaptation. This layer does not send requests, manufacture
-// successes, or alter the quota returned by Steam. The native caller retains the
-// original request/response objects and its normal job/coroutine association.
+// Steam Cloud RPC wire adaptation used by the DLL's active transport. This layer
+// maps game namespaces and preserves server response metadata and quotas.
 namespace Steam760 {
 
 inline constexpr uint32_t kAppId = 760;

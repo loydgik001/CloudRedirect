@@ -105,9 +105,9 @@ for Steam IPC. Cancellation permits up to one second for process teardown.
 {"operation":"list"}
 {"operation":"list","game_app_id":264710}
 {"operation":"quota"}
-{"operation":"delete","files":["st/264710/slot1.sav"]}
-{"operation":"clear-game","game_app_id":264710}
-{"operation":"clear-all"}
+{"operation":"delete","account_id":123,"files":["st/264710/slot1.sav"]}
+{"operation":"clear-game","account_id":123,"game_app_id":264710}
+{"operation":"clear-all","account_id":123}
 ```
 
 Each line is a separate request. A game ID is a positive uint32 excluding
@@ -120,8 +120,9 @@ omitted game ID never implies this operation.
 
 Unknown and duplicate fields, malformed JSON, invalid combinations, NUL in
 filenames and invalid game IDs are rejected by the helper before Steam loads.
-Deletion snapshots filenames before issuing `FileDelete` calls, continues after
-individual failures and never calls `FileForget` unconditionally.
+Deletion snapshots filenames and verifies the supplied account before accessing
+files. Each successful server deletion is confirmed against a fresh inventory.
+Individual failures retain the completed results.
 
 Steam must already be running and logged in. The helper sets its own
 `SteamAppId` and `SteamGameId` to 760 before loading the installation's
@@ -129,10 +130,9 @@ Steam must already be running and logged in. The helper sets its own
 obtaining RemoteStorage. No Steamworks redistributable is bundled.
 
 Results contain `app_id:760` and an `ok` flag. Deletion results report accepted
-and failed counts and a result for each file. **Accepted** means Steam's native
-`FileDelete` returned true; it does not prove permanent remote removal. A list
-is the inventory currently known to Steam and does not guarantee a complete
-server inventory. Preserve 64-bit quota, size and timestamp values in the host.
+and failed counts and a result for each file. **Accepted** confirms the server
+deletion and the filename's absence from the server inventory. Preserve 64-bit
+quota, size and timestamp values in the host.
 
 Request and result use dedicated files between the DLL and helper. Steam
 runtime stdout is not a JSON channel. The helper can report `ok:false` even
@@ -150,12 +150,12 @@ provider silently when replacing the DLL.
 
 ## Steam760 metadata provider
 
-The complete current Windows 760 implementation includes an `ICloudProvider`
-for CloudRedirect's own metadata. It uses the host's helper and the same API-v2
-process adapter; there is no intermediate-DLL compatibility path or independent
-metadata API version. Hosts write absolute UTF-8 `steam_path` and
-`steam760_helper_path` values in `config.json`. `provider:"steam760"` selects it
-for metadata while game Cloud RPCs continue to use native Steam forwarding.
+The Windows 760 implementation includes an `ICloudProvider` for CloudRedirect's
+own metadata. The DLL owns a Steam UnifiedMessages connection and HTTP transfers.
+Hosts write the absolute UTF-8 `steam_path` in `config.json`.
+`provider:"steam760"` enables core synchronization. Game upload requests hand
+their payloads to the core, which performs the server upload and commit within
+the game's server batch. The API-v2 helper interface serves host management.
 
 Logical provider keys map to `cr/<accountId>/<appId>/<file>` in AppID 760.
 The consolidated achievements/statistics/playtime blob is
@@ -165,23 +165,12 @@ before upload. `list-all-stats steam760` reads the same provider in a host CLI
 worker. Steam must be running and logged in; cloud-disabled and account-mismatch
 results fail without reporting an empty successful synchronization.
 
-The helper supports these storage requests in addition to management commands:
-
-```json
-{"operation":"storage-list","path":""}
-{"operation":"storage-exists","path":"123/0/stats.json"}
-{"operation":"storage-read","path":"123/0/stats.json","local_file":"D:\\temp\\payload.bin"}
-{"operation":"storage-write","path":"123/0/stats.json","local_file":"D:\\temp\\payload.bin"}
-{"operation":"storage-delete","path":"123/0/stats.json"}
-```
-
-`path` is a relative provider key; non-list requests require an account, app and
-filename. The helper checks that the account is the currently signed-in Steam
-user. Listing is limited to that user's `cr/` namespace. Binary transfers use
-separate temporary files (up to 64 MiB) without increasing the 4 MiB JSON request
-limit. A successful write includes native acceptance and identical local readback;
-Steam owns server upload and synchronization, which requires separate live
-cross-machine verification.
+The provider checks each logical path's account against the signed-in Steam
+user. Listing is limited to that user's `cr/` namespace. Uploads request a URL
+with `Cloud.BeginHTTPUpload`, transfer the payload over HTTP, and require
+`Cloud.CommitHTTPUpload` to confirm `file_committed`. Metadata writes download
+the server copy and compare its bytes. The provider performs these operations
+in memory within the DLL.
 
 ## Common provider file interface
 
@@ -198,8 +187,8 @@ to `st/<gameAppId>/<relative filename>` and verifies the signed-in account on
 every operation. Hosts must not implement this mapping. Listings exclude `cr/`,
 screenshots and other non-game namespaces. Empty account/game directories are
 virtual: removing one succeeds only after a complete, account-checked listing
-confirms no files remain. File reads and writes preserve binary bytes and use
-the explicit host helper path.
+confirms no files remain. File reads and writes preserve binary bytes through
+the DLL's own Steam and HTTP connections.
 
 The DLL's `CloudRedirect_CliMain` exposes the same interface to process hosts:
 
@@ -212,7 +201,7 @@ provider-files <provider> <absolute-init-path> <absolute-request-file>
 and `requires_steam_session`. It does not initialize the provider or contact
 Steam. `provider-files` initializes the selected provider using the supplied
 path. For `steam760`, this is a JSON configuration with the host's absolute
-`steam_path` and `steam760_helper_path`; for `folder`, it is the storage root.
+`steam_path`; for `folder`, it is the storage root.
 
 The request is one strict UTF-8 JSON object with unique string fields:
 

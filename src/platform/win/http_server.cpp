@@ -297,7 +297,9 @@ static void HandleClient(SOCKET client) {
 
             // Decompress Steam's optional ZIP wrapper so blob storage holds raw content.
             std::vector<uint8_t> decompressed;
-            if (TryDecompressZip(bodyData, decompressed)) {
+            const bool runtimeUpload = filename.starts_with("__steam760/");
+            if ((!runtimeUpload || strstr(path, "?decompress=1") != nullptr) &&
+                TryDecompressZip(bodyData, decompressed)) {
                 LOG("[HTTP] PUT %s -> decompressed %zu -> %zu bytes",
                     path, bodyData.size(), decompressed.size());
                 bodyData = std::move(decompressed);
@@ -374,7 +376,13 @@ static void HandleClient(SOCKET client) {
         if (ParseBlobPath(path, "/download/", accountId, appId, filename)) {
             // Use RetrieveBlob which checks local cache first, then fetches from cloud on-demand
             bool found = false;
-            std::vector<uint8_t> data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+            std::vector<uint8_t> data;
+            if (filename.starts_with("__steam760/")) {
+                found = HasBlob(accountId, appId, filename);
+                if (found) data = ReadBlob(accountId, appId, filename);
+            } else {
+                data = CloudStorage::RetrieveBlob(accountId, appId, filename, &found);
+            }
 
             if (found) {
                 LOG("[HTTP] GET %s -> serving %zu bytes (app %u, file %s)",
@@ -704,6 +712,19 @@ std::vector<uint8_t> ReadBlob(uint32_t accountId, uint32_t appId, const std::str
         std::istreambuf_iterator<char>(f),
         std::istreambuf_iterator<char>()
     );
+}
+
+bool WriteBlob(uint32_t accountId, uint32_t appId, const std::string& filename,
+               const std::vector<uint8_t>& bytes) {
+    const auto path = BlobPath(accountId, appId, filename);
+    if (!ValidateBlobPath(path)) return false;
+    std::error_code error;
+    std::filesystem::create_directories(FileUtil::Utf8ToPath(path).parent_path(), error);
+    if (error) return false;
+    if (!FileUtil::AtomicWriteBinary(path, bytes.data(), bytes.size(), nullptr)) return false;
+    std::lock_guard lock(g_memBlobMtx);
+    g_memBlobs.erase({accountId, appId, filename});
+    return true;
 }
 
 bool DeleteBlob(uint32_t accountId, uint32_t appId, const std::string& filename) {

@@ -33,9 +33,9 @@ CR_API bool CR_InitCloudSave(const char* steamPath, CR_NotifyFn notify);
 // namespace app or method is unrecognized -- caller should chain to the
 // original. respBuf is caller-allocated; respLen receives actual size written.
 //
-// With provider="steam760", Cloud.* returns false so the caller chains to
-// Steam. Install CR_InstallVtableHooks even if the host has its own hooks: the
-// native yielding transport performs the 760 request/response adaptation.
+// With provider="steam760", recognized Cloud.* methods use the DLL's active
+// Steam/HTTP runtime. Invoke from a host worker or yielding hook so Steam's
+// network thread remains available during server requests.
 // Player.* RPCs are handled only when the
 // corresponding stats sync feature is enabled (see below):
 //   Player.GetUserStats#1          -> requires CR_EnableStatsSync(achievements)

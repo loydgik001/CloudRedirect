@@ -30,6 +30,7 @@
 #ifdef _WIN32
 #include <Windows.h>
 #include <Shlobj.h>
+#include <io.h>
 #else
 #include <unistd.h>
 #include <pwd.h>
@@ -1629,6 +1630,47 @@ static void PrintUsage() {
     fprintf(stderr, "\nProviders: gdrive, onedrive, r2, s3, folder, webdav, steam760\n");
 }
 
+#ifdef _WIN32
+class ScopedSteamDiagnostics {
+public:
+    bool Redirect() {
+        std::fflush(stdout);
+        savedDescriptor_ = _dup(_fileno(stdout));
+        if (savedDescriptor_ == -1) return false;
+        savedHandle_ = GetStdHandle(STD_OUTPUT_HANDLE);
+        sharedHandle_ = savedHandle_ == reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout)));
+        if (!SetStdHandle(STD_OUTPUT_HANDLE, GetStdHandle(STD_ERROR_HANDLE)) ||
+            _dup2(_fileno(stderr), _fileno(stdout)) != 0) {
+            Restore();
+            return false;
+        }
+        return true;
+    }
+
+    bool Restore() {
+        if (savedDescriptor_ == -1) return true;
+        std::fflush(stdout);
+        const bool restored = _dup2(savedDescriptor_, _fileno(stdout)) == 0;
+        const auto handle = sharedHandle_
+            ? reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stdout))) : savedHandle_;
+        const bool restoredHandle = SetStdHandle(STD_OUTPUT_HANDLE, handle) != FALSE;
+        _close(savedDescriptor_);
+        savedDescriptor_ = -1;
+        return restored && restoredHandle;
+    }
+
+    ~ScopedSteamDiagnostics() { Restore(); }
+    ScopedSteamDiagnostics() = default;
+    ScopedSteamDiagnostics(const ScopedSteamDiagnostics&) = delete;
+    ScopedSteamDiagnostics& operator=(const ScopedSteamDiagnostics&) = delete;
+
+private:
+    int savedDescriptor_ = -1;
+    HANDLE savedHandle_ = nullptr;
+    bool sharedHandle_ = false;
+};
+#endif
+
 int RunCli(int argc, char** argv) {
     // Skip program name and "--cli"
     if (argc < 3) {
@@ -1638,6 +1680,17 @@ int RunCli(int argc, char** argv) {
     
     const char* command = argv[2];
     std::string result;
+#ifdef _WIN32
+    // Steam's in-process client may print diagnostics while these commands run.
+    // Reserve stdout for their final JSON response and preserve diagnostics.
+    ScopedSteamDiagnostics diagnostics;
+    const bool steam760 = argc > 3 && strcmp(argv[3], "steam760") == 0 &&
+        (strcmp(command, "provider-files") == 0 || strcmp(command, "list-all-stats") == 0);
+    if (steam760 && !diagnostics.Redirect()) {
+        printf("%s\n", JsonError("Cannot separate Steam diagnostics from the JSON response").c_str());
+        return 1;
+    }
+#endif
     
     if (strcmp(command, "provider-info") == 0 || strcmp(command, "provider-files") == 0) {
         const bool info = strcmp(command, "provider-info") == 0;
@@ -1775,6 +1828,12 @@ int RunCli(int argc, char** argv) {
     }
     
     // Output JSON result
+#ifdef _WIN32
+    if (!diagnostics.Restore()) {
+        fprintf(stderr, "Cannot restore the CLI JSON output stream\n");
+        return 1;
+    }
+#endif
     printf("%s\n", result.c_str());
     
     // Check if result indicates success

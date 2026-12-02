@@ -6,7 +6,7 @@ and other hosts. Configuration, authentication flows, progress and management
 pages belong to the host application.
 
 The project retains the native providers, save synchronization, AutoCloud,
-statistics, host integration and experimental AppID 760 RPC redirection. The
+statistics, host integration and experimental active AppID 760 transfers. The
 original WPF and Qt/QML applications, Flatpak desktop packaging and standalone
 CLI launchers have been removed. The original UI business logic can be read at
 upstream commit `d00e36704873ac580c18b326eadd5a3a35bacfc1` in Git history.
@@ -17,7 +17,7 @@ preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
 ## Releases
 
-Version **2.6.11** release attachments contain only:
+Version **2.6.12** plugin packages contain only:
 
 - `cloud_redirect.dll`
 - `cloud_redirect.dll.sha256`
@@ -50,29 +50,33 @@ DLL's supported native interface. Game `264710` and filename `slot1.sav` become
 AppID `760` and `st/264710/slot1.sav`. Different games use separate filename
 namespaces and share the account's actual AppID 760 quota.
 
-Native upload, commit, download, delete, upload batches and changelist flows
-are adapted. Changelist adaptation preserves root tokens, timestamps,
-tombstones, change numbers and delta status. Download replies restore the
+The DLL handles upload, commit, download, delete, upload batches and changelist
+flows. It uses the signed-in Steam client's UnifiedMessages interface and
+performs server HTTP transfers directly. Game uploads enter through the core's
+loopback HTTP server, then complete through server upload and commit requests.
+Batch IDs remain attached to uploads and deletions, and successful completion
+waits for the server's reply. Changelist adaptation preserves root tokens,
+timestamps, tombstones, change numbers and delta status. Download replies restore the
 original game's AppID. Other-game file details are rejected. Legacy
 `Cloud.EnumerateUserFiles` is rejected for redirected games because its
 pagination cannot produce a complete per-game inventory.
 
-A host using `CR_HandleCloudRpc` must also install `CR_InstallVtableHooks` and
-let unhandled Cloud RPCs continue through Steam's transport. The byte-buffer
-interface cannot invoke Steam's yielding transport itself. Achievements,
-statistics and playtime use a metadata cloud provider backed by the host's
-760 helper. Its account blob lives at `cr/<accountId>/0/stats.json`, separate
-from native game saves. Configure absolute `steam_path` and
-`steam760_helper_path` values; both paths may differ from the DLL directory.
-The current modified DLL includes this provider with the complete API-v2
-contract, without a separate intermediate-build compatibility path.
+Hosts can use `CR_HandleCloudRpc` for managed games. `CR_InstallVtableHooks`
+connects Steam's native request and notification entry points to the same active
+transfer core. Unhandled RPCs continue through Steam's transport. Achievements,
+statistics and playtime use the DLL's direct metadata provider. Its account blob
+lives at `cr/<accountId>/0/stats.json`, separate from game files. Configure an
+absolute `steam_path` for the provider. Core transfers run through their own
+Steam connections and leave the host process's Steam AppID environment intact.
 
-The version-2 760 management interface accepts an explicit helper path. Steam
-must be running and logged in. The helper binds to and verifies AppID 760 in a
-separate process. Native `FileDelete` acceptance is reported as **accepted**;
-it is not a confirmation of permanent deletion on Steam's servers. Live
-retention, conflicts and restoration on another machine require separate
-acceptance testing.
+The separate version-2 760 management interface accepts an explicit host-owned
+helper path. Steam must be running and logged in. That helper binds to and
+verifies AppID 760 in its own process. The DLL's provider and game runtime
+operate independently of this management helper.
+
+A live provider upload, download and delete round trip has been verified.
+Gameplay synchronization and restoration between two machines remain
+unverified.
 
 ### WebDAV
 
@@ -108,7 +112,7 @@ No .NET, WPF, Qt or adjacent FlSteamLua checkout is required.
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release --target cloud_redirect steam760_rpc_tests steam760_api_tests steam760_provider_tests
+cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 cmake --install build --config Release --prefix build/package
 ```
@@ -123,4 +127,4 @@ and the versioned process API.
 Linux core sources remain available for native integration. Desktop packaging
 and a standalone Linux launcher are not maintained by this fork.
 
-See [v2.6.11 release notes](docs/releases/v2.6.11.md).
+See [v2.6.12 release notes](docs/releases/v2.6.12.md).
