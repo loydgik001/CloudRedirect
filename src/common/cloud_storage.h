@@ -109,6 +109,8 @@ bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     std::vector<uint8_t>& outData);
 bool UploadCloudMetadataText(uint32_t accountId, uint32_t appId,
     const char* name, const std::string& content);
+bool UploadCloudMetadataBytes(uint32_t accountId, uint32_t appId,
+    const char* name, const std::vector<uint8_t>& content);
 // Queued (thread-safe) variant: serializes on the cloud work queue.
 void UploadCloudMetadataTextAsync(uint32_t accountId, uint32_t appId,
     const char* name, const std::string& content);

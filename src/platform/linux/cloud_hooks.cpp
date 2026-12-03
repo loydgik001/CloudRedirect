@@ -5,6 +5,7 @@
 #include "live_playtime.h"
 
 #include "stats_store.h"
+#include "cloud_stats_sync.h"
 #include "stats_handlers.h"
 #include "metadata_sync.h"
 #include "rpc_handlers.h"
@@ -324,6 +325,8 @@ static void EnsureInitialized() {
                     MetadataSync::syncPlaytime = cfg["sync_playtime"].boolean();
             }
 
+            MetadataSync::ConfigureAchievementSyncMode(cfg);
+
             // Concurrency cap, not a speed knob (see g_uploadInFlightCapBytes).
             // Clamp 24..64 MB; out-of-range/absent keeps the 24 MB default.
             if (cfg["upload_inflight_mb"].type == Json::Type::Number) {
@@ -387,101 +390,7 @@ static void EnsureInitialized() {
 
         // Stats/achievement/playtime subsystem; skipped entirely when disabled.
         if (g_statsSyncEnabled.load(std::memory_order_relaxed)) {
-        // Stats sync as one account-wide blob at <accountId>/0/stats.json (appId ->
-        // stats JSON), not one blob per app (a Drive round-trip per app at startup).
-        StatsStore::SetCloudProvider(
-            // pullAll: one download of the account blob, split into per-app entries.
-            [](std::unordered_map<uint32_t, std::string>& out) -> bool {
-                uint32_t accountId = CloudIntercept::GetAccountId();
-                if (accountId == 0) return false;
-                std::vector<uint8_t> data;
-                auto fetch = CloudStorage::FetchCloudMetadataStatus(
-                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json", data);
-                if (fetch == CloudStorage::MetadataFetch::Error)
-                    return false; // transient failure -> keep the existing cloud cache
-                if (fetch == CloudStorage::MetadataFetch::Missing || data.empty())
-                    return true;  // no account blob yet -> empty (not a failure)
-                Json::Value root = Json::Parse(
-                    std::string(reinterpret_cast<const char*>(data.data()), data.size()));
-                if (root.type != Json::Type::Object) return true;
-                for (const auto& [appIdStr, appVal] : root.objVal) {
-                    uint32_t appId = (uint32_t)strtoul(appIdStr.c_str(), nullptr, 10);
-                    if (appId == 0) continue;
-                    out[appId] = Json::Stringify(appVal);
-                }
-                return true;
-            },
-            // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
-            // another device) and upload once; skip if nothing changed.
-            [](const std::unordered_map<uint32_t, std::string>& all) {
-                // Detached worker: register with the in-flight drain so
-                // CloudStorage::Shutdown waits for the provider read below before
-                // tearing g_provider down (UAF guard).
-                CloudStorage::InflightSyncScope guard;
-                if (!guard.entered) return;
-
-                uint32_t accountId = CloudIntercept::GetAccountId();
-                if (accountId == 0) return;
-
-                Json::Value root = Json::Object();
-                std::vector<uint8_t> cur;
-                if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                        accountId, CloudIntercept::kAccountScopeAppId, "stats.json",
-                        nullptr, cur) && !cur.empty()) {
-                    Json::Value parsed = Json::Parse(
-                        std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
-                    if (parsed.type == Json::Type::Object) root = std::move(parsed);
-                }
-
-                auto resetApps = StatsStore::ConsumeResetApps();
-
-                bool changed = false;
-                for (const auto& [appId, json] : all) {
-                    if (appId == 0) continue;
-                    std::string key = std::to_string(appId);
-                    std::string mergedEntry;
-                    if (resetApps.count(appId)) {
-                        mergedEntry = json;
-                    } else {
-                        std::string baseEntry = root.has(key)
-                            ? Json::Stringify(root.objVal[key]) : std::string();
-                        mergedEntry = StatsStore::MergeAppStatsJson(baseEntry, json);
-                    }
-                    Json::Value appVal = Json::Parse(mergedEntry);
-                    if (!root.has(key) || !Json::DeepEqual(root.objVal[key], appVal)) {
-                        root.objVal[key] = std::move(appVal);
-                        changed = true;
-                    }
-                }
-                if (!changed) return;
-
-                std::string merged = Json::Stringify(root);
-                CloudStorage::UploadCloudMetadataTextAsync(
-                    accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
-            },
-            // pullLegacy: read one app's old per-app blob for migration into the account blob.
-            [](uint32_t appId) -> std::string {
-                CloudStorage::InflightSyncScope guard;
-                if (!guard.entered) return std::string();
-                uint32_t accountId = CloudIntercept::GetAccountId();
-                if (accountId == 0) return std::string();
-                std::vector<uint8_t> data;
-                if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                        accountId, appId, "stats.json", nullptr, data) && !data.empty())
-                    return std::string(reinterpret_cast<const char*>(data.data()), data.size());
-                return std::string();
-            },
-            // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
-            [](uint32_t appId) -> std::string {
-                CloudStorage::InflightSyncScope guard;
-                if (!guard.entered) return std::string();
-                uint32_t accountId = CloudIntercept::GetAccountId();
-                if (accountId == 0) return std::string();
-                std::vector<uint8_t> data;
-                if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))
-                    return std::string(reinterpret_cast<const char*>(data.data()), data.size());
-                return std::string();
-            });
+        CloudStatsSync::Install();
         // Track playtime/stats for namespace (lua) apps only -- real owned games
         // must never have their playtime recorded or synced.
         StatsHandlers::SetNamespacePredicate(
@@ -514,10 +423,10 @@ static void EnsureInitialized() {
                 for (int i = 0; i < 60 && !g_shuttingDown.load(std::memory_order_acquire); ++i)
                     sleep(1);
                 if (g_shuttingDown.load(std::memory_order_acquire)) break;
-                // Pure playtime feature: skip the cloud pull + live push when off.
-                if (!MetadataSync::syncPlaytime.load(std::memory_order_relaxed)) continue;
+                const bool playtime = MetadataSync::syncPlaytime.load(std::memory_order_relaxed);
+                if (!playtime && !MetadataSync::syncAchievements.load(std::memory_order_relaxed)) continue;
                 auto changed = StatsStore::RefreshFromCloud(CloudIntercept::GetNamespaceApps());
-                if (!changed.empty() && LivePlaytime::Ready()) {
+                if (playtime && !changed.empty() && LivePlaytime::Ready()) {
                     PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed);
                     if (body.Size() > 0)
                         LivePlaytime::Queue(body.Data());

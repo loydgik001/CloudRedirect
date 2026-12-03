@@ -3,6 +3,7 @@
 #include "rpc_handlers.h"
 #include "stats_handlers.h"
 #include "stats_store.h"
+#include "cloud_stats_sync.h"
 #include "app_state.h"
 #include "protobuf.h"
 #include "steam760_rpc.h"
@@ -5132,6 +5133,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             MetadataSync::syncAchievements = cfg["sync_achievements"].boolean();
         if (cfg["sync_playtime"].type == Json::Type::Bool)
             MetadataSync::syncPlaytime = cfg["sync_playtime"].boolean();
+        MetadataSync::ConfigureAchievementSyncMode(cfg);
         // schema_fetch is retired and no longer honored; it stays off regardless of config.
         LOG("[Stats] Sync gates: achievements=%d, playtime=%d, steamTools=%d, stGateOpen=%d",
             MetadataSync::syncAchievements.load() ? 1 : 0,
@@ -5179,114 +5181,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     g_startupMetadataScheduled.store(false);
 
     // Native stats / playtime store (cloud-backed). Must come after CloudStorage.
-    // Stats sync as one account-wide blob at <accountId>/0/stats.json (appId ->
-    // stats JSON), not one blob per app (a Drive round-trip per app at startup).
-    StatsStore::SetCloudProvider(
-        // pullAll: one download of the account blob, split into per-app entries.
-        [](std::unordered_map<uint32_t, std::string>& out) -> bool {
-            uint32_t accountId = GetAccountId();
-            if (accountId == 0) return false;
-            std::vector<uint8_t> data;
-            auto fetch = CloudStorage::FetchCloudMetadataStatus(
-                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", data);
-            if (fetch == CloudStorage::MetadataFetch::Error)
-                return false; // transient failure -> keep the existing cloud cache
-            if (fetch == CloudStorage::MetadataFetch::Missing || data.empty())
-                return true;  // no account blob yet -> empty (not a failure)
-            Json::Value root = Json::Parse(
-                std::string(reinterpret_cast<const char*>(data.data()), data.size()));
-            if (root.type != Json::Type::Object) return true;
-            for (const auto& [appIdStr, appVal] : root.objVal) {
-                uint32_t appId = (uint32_t)strtoul(appIdStr.c_str(), nullptr, 10);
-                if (appId == 0) continue;
-                out[appId] = Json::Stringify(appVal);
-            }
-            return true;
-        },
-        // pushAll: RMW-merge our snapshot onto the live blob (don't clobber
-        // another device) and upload once; skip if nothing changed.
-        [](const std::unordered_map<uint32_t, std::string>& all) {
-            // This runs on a detached worker (off Steam's net thread). Register
-            // with the in-flight drain so CloudStorage::Shutdown waits for the
-            // provider read below before tearing g_provider down (UAF guard).
-            CloudStorage::InflightSyncScope guard;
-            if (!guard.entered) return;
-
-            uint32_t accountId = GetAccountId();
-            if (accountId == 0) return;
-
-            // Read the current account blob as the merge base.
-            Json::Value root = Json::Object();
-            std::vector<uint8_t> cur;
-            const auto fetch = CloudStorage::FetchCloudMetadataStatus(
-                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", cur,
-                /*forceRefresh=*/true);
-            if (fetch == CloudStorage::MetadataFetch::Error) {
-                LOG("[Stats] Cloud merge base unavailable; preserving remote account data");
-                return;
-            }
-            if (fetch == CloudStorage::MetadataFetch::Ok && !cur.empty()) {
-                Json::Value parsed = Json::Parse(
-                    std::string(reinterpret_cast<const char*>(cur.data()), cur.size()));
-                if (parsed.type != Json::Type::Object) {
-                    LOG("[Stats] Invalid cloud account blob; preserving remote account data");
-                    return;
-                }
-                root = std::move(parsed);
-            }
-
-            // Consume apps that were intentionally reset -- these must replace
-            // (not merge) the cloud entry so old achievements can't resurrect.
-            auto resetApps = StatsStore::ConsumeResetApps();
-
-            // Fold each app onto the live cloud entry (monotonic merge, not replace).
-            bool changed = false;
-            for (const auto& [appId, json] : all) {
-                if (appId == 0) continue;
-                std::string key = std::to_string(appId);
-                std::string mergedEntry;
-                if (resetApps.count(appId)) {
-                    mergedEntry = json;
-                } else {
-                    std::string baseEntry = root.has(key)
-                        ? Json::Stringify(root.objVal[key]) : std::string();
-                    mergedEntry = StatsStore::MergeAppStatsJson(baseEntry, json);
-                }
-                Json::Value appVal = Json::Parse(mergedEntry);
-                if (!root.has(key) || !Json::DeepEqual(root.objVal[key], appVal)) {
-                    root.objVal[key] = std::move(appVal);
-                    changed = true;
-                }
-            }
-            if (!changed) return;  // nothing to write
-
-            std::string merged = Json::Stringify(root);
-            CloudStorage::UploadCloudMetadataTextAsync(
-                accountId, CloudIntercept::kAccountScopeAppId, "stats.json", merged);
-        },
-        // pullLegacy: read one app's old per-app blob for migration into the account blob.
-        [](uint32_t appId) -> std::string {
-            CloudStorage::InflightSyncScope guard;
-            if (!guard.entered) return std::string();
-            uint32_t accountId = GetAccountId();
-            if (accountId == 0) return std::string();
-            std::vector<uint8_t> data;
-            if (CloudStorage::DownloadCloudMetadataWithLegacyFallback(
-                    accountId, appId, "stats.json", nullptr, data) && !data.empty())
-                return std::string(reinterpret_cast<const char*>(data.data()), data.size());
-            return std::string();
-        },
-        // pullLegacyPlaytime: read one app's first-format Playtime/<appId>.bin from cloud.
-        [](uint32_t appId) -> std::string {
-            CloudStorage::InflightSyncScope guard;
-            if (!guard.entered) return std::string();
-            uint32_t accountId = GetAccountId();
-            if (accountId == 0) return std::string();
-            std::vector<uint8_t> data;
-            if (CloudStorage::DownloadLegacyPlaytimeBlob(accountId, appId, data))
-                return std::string(reinterpret_cast<const char*>(data.data()), data.size());
-            return std::string();
-        });
+    CloudStatsSync::Install();
     // Restrict all playtime/stats tracking to namespace/lua apps only -- real
     // owned games must never have their playtime recorded or synced.
     StatsHandlers::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });
@@ -5332,15 +5227,13 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                 for (int i = 0; i < 60 && !g_shuttingDown.load(); ++i)
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                 if (g_shuttingDown.load()) return;
-                // Pure playtime feature: skip the cloud pull + live push when off.
-                // Third-party (cloudSaveOnly): StGateOpen is false (no SteamTools DLL),
-                // so PlaytimeEnabled() is always false -- check raw config instead.
-                bool canPoll = g_cloudSaveOnly.load(std::memory_order_relaxed)
-                    ? MetadataSync::syncPlaytime.load(std::memory_order_relaxed)
-                    : MetadataSync::PlaytimeEnabled();
+                const bool hosted = g_cloudSaveOnly.load(std::memory_order_relaxed);
+                const bool playtime = hosted ? MetadataSync::syncPlaytime.load() : MetadataSync::PlaytimeEnabled();
+                const bool achievements = hosted ? MetadataSync::syncAchievements.load() : MetadataSync::AchievementsEnabled();
+                const bool canPoll = playtime || achievements;
                 if (!canPoll) continue;
                 auto changed = StatsStore::RefreshFromCloud(GetNamespaceApps());
-                if (changed.empty()) continue;
+                if (!playtime || changed.empty()) continue;
                 PB::Writer body = StatsHandlers::BuildLastPlayedNotificationBody(changed);
                 if (body.Size() > 0)
                     QueueLastPlayedUpdate(body.Data());

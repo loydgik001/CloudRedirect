@@ -88,6 +88,8 @@ set(COMMON_SOURCES
     src/common/parental_bypass.cpp
     src/common/metadata_sync.cpp
     src/common/stats_store.cpp
+    src/common/stats_binary.cpp
+    src/common/cloud_stats_sync.cpp
     src/common/stats_handlers.cpp
     src/common/miniz.c
     src/common/miniz_tdef.c
@@ -234,6 +236,14 @@ install(DIRECTORY docs/ DESTINATION share/doc/CloudRedirect/docs)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(stats_binary_tests
+        test/stats_binary_tests.cpp
+        src/common/stats_binary.cpp
+    )
+    target_include_directories(stats_binary_tests PRIVATE src/common)
+    add_test(NAME stats_binary_tests COMMAND stats_binary_tests)
+    set_tests_properties(stats_binary_tests PROPERTIES TIMEOUT 10)
+
     add_executable(steam760_rpc_tests
         test/steam760_rpc_tests.cpp
         src/common/steam760_rpc.cpp
@@ -253,6 +263,26 @@ if(BUILD_TESTING)
     set_tests_properties(steam760_notification_tests PROPERTIES TIMEOUT 10)
 
     if(WIN32)
+        add_executable(cloud_stats_sync_tests
+            test/cloud_stats_sync_tests.cpp
+            src/common/cloud_stats_sync.cpp
+            src/common/stats_binary.cpp
+            src/common/stats_store.cpp
+            src/common/metadata_sync.cpp
+            src/common/json.cpp
+            src/common/vdf.cpp
+            src/platform/win/platform_win.cpp
+            src/common/miniz.c
+            src/common/miniz_tdef.c
+            src/common/miniz_tinfl.c
+            src/common/miniz_zip.c
+        )
+        target_include_directories(cloud_stats_sync_tests PRIVATE src/common src/platform/win)
+        target_compile_definitions(cloud_stats_sync_tests PRIVATE MINIZ_NO_STDIO CR_STATS_TESTING)
+        target_link_libraries(cloud_stats_sync_tests PRIVATE Crypt32 Shell32 Advapi32)
+        add_test(NAME cloud_stats_sync_tests COMMAND cloud_stats_sync_tests)
+        set_tests_properties(cloud_stats_sync_tests PROPERTIES TIMEOUT 20)
+
         add_executable(steam760_provider_tests
             test/steam760_provider_tests.cpp
             src/providers/steam760_provider.cpp

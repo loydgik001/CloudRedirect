@@ -94,10 +94,14 @@ Batch completion still validates local pending/failed operations before sending;
 the blocking completion RPC continues to require the server's response.
 
 Logical provider keys map to `cr/<accountId>/<appId>/<file>` in AppID 760.
-The consolidated achievements/statistics/playtime blob is
-`cr/<accountId>/0/stats.json`; normal game files stay under `st/<gameAppId>/`.
-The existing account merge combines achievement unlocks and per-device playtime
-before upload. `list-all-stats steam760` reads the same provider in a host CLI
+The account statistics index is `cr/<accountId>/0/stats.json`; normal game files
+stay under `st/<gameAppId>/`. Each index entry records `achievement_sync_mode`:
+`json` or an absent field stores achievements inline, while `binary` reads them
+from `cr/<accountId>/<gameAppId>/stats.bin`. The local setting controls future
+uploads only. Binary upload completion precedes the index update and removal of
+that game's inline `stats`, `achievements` and `crc_stats` fields. Other entries
+remain unchanged. Achievement unlocks and per-device playtime are merged before
+upload. `list-all-stats steam760` follows each entry's recorded format in a host CLI
 worker. Steam must be running and logged in; cloud-disabled and account-mismatch
 results fail without reporting an empty successful synchronization.
 

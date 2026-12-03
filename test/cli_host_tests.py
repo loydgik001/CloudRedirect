@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import struct
 import sys
 import tempfile
 
@@ -175,6 +176,95 @@ def main() -> None:
         app = data["apps"][0]
         assert app["account_id"] == "123" and app["app_id"] == "440", app
         assert json.loads(app["content"]) == content, app
+
+        # A cloud record selects each game's format, independently of this
+        # computer's upload preference. Construct the versioned wire payload.
+        def stats_binary(app_id: int) -> bytes:
+            schema = b"existing definition bytes"
+            data = bytearray(b"CRAS" + struct.pack("<6I", 1, app_id, 987, 1, 1, len(schema)))
+            data.extend(struct.pack("<IIB", 7, 41, 2))
+            data.extend(struct.pack("<II", 9, 3))
+            data.extend(struct.pack("<32I", 100, 200, *([0] * 30)))
+            for name in ["First unlock", "第二个成就", *([""] * 30)]:
+                encoded = name.encode("utf-8")
+                data.extend(struct.pack("<I", len(encoded)))
+                data.extend(encoded)
+            return bytes(data) + schema
+
+        selected_binary = storage / "123/440/stats.bin"
+        selected_binary.write_bytes(stats_binary(440))
+        unselected_binary = storage / "123/570/stats.bin"
+        unselected_binary.parent.mkdir(parents=True)
+        unselected_binary.write_bytes(stats_binary(570))
+        stray_binary = storage / "123/999/stats.bin"
+        stray_binary.parent.mkdir(parents=True)
+        stray_binary.write_bytes(b"not metadata without an account record")
+        nested_binary = storage / "123/888/blobs/save/stats.bin"
+        nested_binary.parent.mkdir(parents=True)
+        nested_binary.write_bytes(b"ordinary game data")
+        nested_json = nested_binary.with_suffix(".json")
+        nested_json.write_text("ordinary game data", encoding="utf-8")
+        stale = {
+            "crc_stats": 111,
+            "stats": [{"id": 7, "value": 999}],
+            "achievements": [{"stat_id": 9, "bits": 4}],
+        }
+        playtime = {"minutes_forever": 123, "per_device": {"fixture-pc": {"windows": 123}}}
+        cloud_entries = {
+            "440": {**stale, "playtime": playtime, "achievement_sync_mode": "binary"},
+            "570": {**content, "achievement_sync_mode": "json"},
+            "730": content,
+        }
+        stats.write_text(json.dumps(cloud_entries), encoding="utf-8")
+        legacy_json = storage / "123/440/stats.json"
+        legacy_json.write_text(json.dumps(stale), encoding="utf-8")
+        for local_mode in ["json", "binary"]:
+            (configuration / "config.json").write_text(json.dumps({
+                "sync_path": str(storage), "achievement_sync_mode": local_mode,
+            }), encoding="utf-8")
+            apps = {entry["app_id"]: json.loads(entry["content"])
+                    for entry in invoke("list-all-stats", "folder")["apps"]}
+            assert set(apps) == {"440", "570", "730"}, apps
+            decoded = apps["440"]
+            assert decoded["crc_stats"] == 987, decoded
+            assert decoded["stats"] == [{"id": 7, "value": 41, "merge": 2}], decoded
+            assert decoded["achievements"][0]["bits"] == 3, decoded
+            assert decoded["achievements"][0]["unlock_times"][:2] == [100, 200], decoded
+            assert decoded["achievements"][0]["names"][:2] == ["First unlock", "第二个成就"], decoded
+            assert decoded["playtime"] == playtime, decoded
+            assert apps["570"] == cloud_entries["570"], apps
+            assert apps["730"] == content, apps
+
+        before = {path.relative_to(storage): path.read_bytes()
+                  for path in storage.rglob("*") if path.is_file()}
+        assert before[selected_binary.relative_to(storage)] == stats_binary(440)
+        selected_binary.write_bytes(b"broken binary snapshot")
+        failed = invoke("list-all-stats", "folder", success=False)
+        assert "binary statistics" in failed["error"], failed
+        assert selected_binary.read_bytes() == b"broken binary snapshot"
+        selected_binary.unlink()
+        failed = invoke("list-all-stats", "folder", success=False)
+        assert "binary statistics" in failed["error"], failed
+        assert not selected_binary.exists()
+        selected_binary.write_bytes(stats_binary(570))
+        invoke("list-all-stats", "folder", success=False)
+        selected_binary.write_bytes(stats_binary(440))
+        assert {path.relative_to(storage): path.read_bytes()
+                for path in storage.rglob("*") if path.is_file()} == before
+
+        for invalid in ["unknown", None, 2]:
+            stats.write_text(json.dumps({"440": {"achievement_sync_mode": invalid}}), encoding="utf-8")
+            invoke("list-all-stats", "folder", success=False)
+        stats.write_text("{invalid", encoding="utf-8")
+        recovered = invoke("list-all-stats", "folder")
+        assert len(recovered["apps"]) == 1
+        assert json.loads(recovered["apps"][0]["content"]) == stale
+
+        # An absent marker retains JSON semantics even if a binary exists and
+        # the local upload format is binary. No legacy JSON fallback for binary.
+        stats.write_text(json.dumps({"440": content}), encoding="utf-8")
+        data = invoke("list-all-stats", "folder")
+        assert len(data["apps"]) == 1 and json.loads(data["apps"][0]["content"]) == content, data
         assert sorted(path.name for path in configuration.iterdir()) == ["config.json"]
     print("PASS: generic provider CLI handles offline binary/empty/Unicode files, listings, deletion, existence, strict requests and limits; retained statistics CLI passes.")
 

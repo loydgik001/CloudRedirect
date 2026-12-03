@@ -27,7 +27,7 @@ static std::mutex g_mutex;
 // Caller holds g_mutex.
 uint32_t ComputeCrcLocked(const AppStats& stats);
 // Used above its definition.
-static bool ParseAppStatsJson(const std::string& content, AppStats& out);
+bool ParseAppStatsJson(const std::string& content, AppStats& out);
 // Used above its definition.
 static size_t CountUnlockedAchievements(const std::vector<AchievementBlock>& a);
 static bool ReconcileAchievementBits(std::vector<StatEntry>& stats,
@@ -35,8 +35,7 @@ static bool ReconcileAchievementBits(std::vector<StatEntry>& stats,
 static std::unordered_map<uint32_t, AppStats> g_cache;
 static std::unordered_map<uint32_t, bool> g_dirty;
 
-// Cloud-backing provider (installed by the platform layer; see SetCloudProvider).
-// Account-wide blob: one network read for every app, not one per app.
+// Shared cloud adapter installed by the platform layer.
 static CloudPullAllFn g_cloudPullAll;
 static CloudPushAllFn g_cloudPushAll;
 // Reads a single legacy per-app stats blob, for one-time migration into the
@@ -45,12 +44,14 @@ static CloudPullLegacyFn g_cloudPullLegacy;
 // Reads a single first-format playtime blob (Playtime/<appId>.bin) from the cloud.
 static CloudPullLegacyPlaytimeFn g_cloudPullLegacyPlaytime;
 
-// Cached account blob (appId -> stats JSON). Guarded by g_mutex.
-static std::unordered_map<uint32_t, std::string> g_cloudBlobByApp;
+// Cached typed cloud snapshots. Guarded by g_mutex.
+static CloudStats g_cloudBlobByApp;
 // Apps already merged with account blob this fetch cycle. g_mutex.
 static std::unordered_set<uint32_t> g_cloudBlobMerged;
 // True when the account blob needs re-upload. g_mutex.
 static bool g_accountBlobDirty = false;
+static std::unordered_set<uint32_t> g_cloudDirtyApps;
+static std::unordered_map<uint32_t, uint64_t> g_cloudRevisions;
 
 // Apps whose native import was attempted. g_mutex.
 static std::unordered_map<uint32_t, bool> g_importAttempted;
@@ -98,6 +99,11 @@ static void RecomputePlaytimeTotals(PlaytimeData& pt, bool allowShrink = false);
 static bool EndSessionLocked(uint32_t appId);
 static AppStats& GetOrCreateLocked(uint32_t appId);
 static std::mutex& g_pushInFlightMutex = *new std::mutex();
+#ifdef CR_STATS_TESTING
+static std::atomic<uint32_t> g_pendingPushes{0};
+static std::mutex g_pushCompletionMutex;
+static std::condition_variable g_pushCompletion;
+#endif
 
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
                       CloudPullLegacyFn pullLegacy,
@@ -110,18 +116,21 @@ void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
 }
 
 // Pull account blob into g_cloudBlobByApp. Caller must NOT hold g_mutex.
-static bool RefreshCloudBlobCache() {
+static bool RefreshCloudBlobCache(const std::vector<uint32_t>& appIds) {
     CloudPullAllFn pull;
+    uint32_t accountId = 0;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         pull = g_cloudPullAll;
+        accountId = g_accountIdProvider ? g_accountIdProvider() : 0;
     }
-    if (!pull) return false;
+    if (!pull || !accountId) return false;
 
-    std::unordered_map<uint32_t, std::string> fetched;
-    if (!pull(fetched)) return false;
+    CloudStats fetched;
+    if (!pull(accountId, appIds, fetched)) return false;
 
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (!g_accountIdProvider || g_accountIdProvider() != accountId) return false;
     if (g_isNamespaceApp) {
         size_t before = fetched.size();
         for (auto it = fetched.begin(); it != fetched.end(); ) {
@@ -135,15 +144,17 @@ static bool RefreshCloudBlobCache() {
     }
     static bool firstRefresh = true;
     size_t prevCount = g_cloudBlobByApp.size();
+    for (const auto app : g_cloudDirtyApps) {
+        const auto local = g_cloudBlobByApp.find(app);
+        if (local != g_cloudBlobByApp.end()) fetched[app] = local->second;
+    }
     g_cloudBlobByApp = std::move(fetched);
     g_cloudBlobMerged.clear();
     if (firstRefresh || g_cloudBlobByApp.size() != prevCount)
         LOG("[Stats] Cloud blob refreshed: %zu app(s)", g_cloudBlobByApp.size());
     if (firstRefresh) {
         size_t appsWithData = 0;
-        for (const auto& [appId, json] : g_cloudBlobByApp) {
-            AppStats cs;
-            if (!ParseAppStatsJson(json, cs)) continue;
+        for (const auto& [appId, cs] : g_cloudBlobByApp) {
             if (!cs.achievements.empty() || !cs.stats.empty() || cs.playtime.minutesForever)
                 appsWithData++;
         }
@@ -153,13 +164,6 @@ static bool RefreshCloudBlobCache() {
         firstRefresh = false;
     }
     return true;
-}
-
-// Return the cached cloud JSON for one app (from the last account-blob pull).
-// Caller holds g_mutex. Empty string if the app has no cloud stats.
-static std::string CloudJsonForAppLocked(uint32_t appId) {
-    auto it = g_cloudBlobByApp.find(appId);
-    return it != g_cloudBlobByApp.end() ? it->second : std::string();
 }
 
 void SetAccountIdProvider(AccountIdProvider provider) {
@@ -662,17 +666,20 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     // g_accountIdProvider already returns newAccountId, so bypass the normal
     // push path and use the old account ID directly.
     if (g_accountBlobDirty && g_cloudPushAll) {
-        auto snapshot = g_cloudBlobByApp;
+        CloudStats snapshot;
+        for (const auto app : g_cloudDirtyApps) snapshot.emplace(app, g_cloudBlobByApp.at(app));
         auto push = g_cloudPushAll;
+        const auto resets = g_resetApps;
         uint32_t oldAccountId = g_lastSeenAccountId;
         LOG("[Stats] Account switch: flushing blob for outgoing account %u (%zu app(s))",
             oldAccountId, snapshot.size());
         g_accountBlobDirty = false;
+        g_cloudDirtyApps.clear();
         // Release g_mutex for the blocking push, then re-acquire.
         lock.unlock();
         {
             std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
-            push(snapshot);
+            push(oldAccountId, snapshot, resets);
         }
         lock.lock();
     }
@@ -680,6 +687,7 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     g_cache.clear();
     g_importAttempted.clear();
     g_cloudBlobByApp.clear();
+    g_cloudRevisions.clear();
     g_cloudBlobMerged.clear();
     g_dirty.clear();
     g_activeSessions.clear();
@@ -687,6 +695,7 @@ bool ResetForAccountSwitch(uint32_t newAccountId) {
     g_resetApps.clear();
     g_diskLoadPending.clear();
     g_accountBlobDirty = false;
+    g_cloudDirtyApps.clear();
     g_seedDone.store(false, std::memory_order_release);
     g_lastSeenAccountId = newAccountId;
     g_diskAccountId = newAccountId;
@@ -701,6 +710,7 @@ void ResetForTesting() {
     g_cache.clear();
     g_importAttempted.clear();
     g_cloudBlobByApp.clear();
+    g_cloudRevisions.clear();
     g_cloudBlobMerged.clear();
     g_dirty.clear();
     g_activeSessions.clear();
@@ -708,6 +718,7 @@ void ResetForTesting() {
     g_resetApps.clear();
     g_diskLoadPending.clear();
     g_accountBlobDirty = false;
+    g_cloudDirtyApps.clear();
     g_lastSeenAccountId = 0;
     g_diskAccountId = 0;
 }
@@ -819,7 +830,7 @@ static bool ImportNativeStats(uint32_t appId, AppStats& out,
     return importedStats > 0 || !out.schema.empty();
 }
 
-// Writes UserGameStats .bin for SLSsteam's NO_CONNECTION fallback.
+// Writes the native per-game statistics cache.
 // Format: cache { crc; PendingChanges; <statId> { data; AchievementTimes { <bit>=ts } } }
 
 namespace {
@@ -863,7 +874,7 @@ static bool ExportNativeStats(uint32_t appId, const AppStats& stats) {
     uint32_t accountId = g_accountIdProvider();
     if (accountId == 0) return false;
 
-    if (stats.stats.empty() && stats.achievements.empty()) return false;
+    if (stats.stats.empty() && stats.achievements.empty() && stats.schema.empty()) return false;
 
     std::unordered_map<uint32_t, const AchievementBlock*> achMap;
     for (const auto& a : stats.achievements)
@@ -953,9 +964,9 @@ static bool ExportNativeStats(uint32_t appId, const AppStats& stats) {
 
 // Parse the JSON document (stats/achievements/playtime) into `out`.
 // Does NOT touch the separate on-disk schema blob.
-static bool ParseAppStatsJson(const std::string& content, AppStats& out) {
+bool ParseAppStatsJson(const std::string& content, AppStats& out) {
     auto root = Json::Parse(content);
-    if (root.isNull()) return false;
+    if (root.type != Json::Type::Object) return false;
 
     out.crcStats = (uint32_t)root["crc_stats"].integer();
     out.stats.clear();
@@ -1050,7 +1061,7 @@ static bool ParseAppStatsJson(const std::string& content, AppStats& out) {
 }
 
 // Serialize the stats document (everything except the raw schema blob) to JSON.
-static std::string BuildAppStatsJson(const AppStats& stats) {
+std::string BuildAppStatsJson(const AppStats& stats) {
     Json::Value root = Json::Object();
     root.objVal["crc_stats"] = Json::Number(stats.crcStats);
 
@@ -1435,6 +1446,15 @@ static bool MergeStatValues(std::vector<StatEntry>& dst,
     return changed;
 }
 
+void MergeAppStats(AppStats& base, const AppStats& incoming) {
+    MergePlaytime(base.playtime, incoming.playtime);
+    MergeAchievements(base.achievements, incoming.achievements);
+    MergeStatValues(base.stats, incoming.stats);
+    ReconcileAchievementBits(base.stats, base.achievements);
+    if (base.schema.empty()) base.schema = incoming.schema;
+    base.crcStats = ComputeCrcLocked(base);
+}
+
 // Fold `incoming` onto `base` (same app) with the in-store monotonic rules:
 // union playtime, union achievements, stat-value merge. Pure function.
 std::string MergeAppStatsJson(const std::string& base, const std::string& incoming) {
@@ -1448,13 +1468,7 @@ std::string MergeAppStatsJson(const std::string& base, const std::string& incomi
     if (!haveBase) return incoming;
     if (!haveIncoming) return base;
 
-    // Union/max both sides; order-independent for monotonic fields.
-    MergePlaytime(baseStats.playtime, incomingStats.playtime);
-    MergeAchievements(baseStats.achievements, incomingStats.achievements);
-    MergeStatValues(baseStats.stats, incomingStats.stats);
-    ReconcileAchievementBits(baseStats.stats, baseStats.achievements);
-    // Recompute crc over the merged result, not either side's stale token.
-    baseStats.crcStats = ComputeCrcLocked(baseStats);
+    MergeAppStats(baseStats, incomingStats);
     return BuildAppStatsJson(baseStats);
 }
 
@@ -1486,14 +1500,13 @@ static bool LoadAppStatsLocalOnly(uint32_t appId, AppStats& out) {
 // Merge cached cloud blob for one app. Caller holds g_mutex.
 static bool MergeCloudBlobLocked(uint32_t appId, AppStats& out, bool haveLocal) {
     if (g_resetApps.count(appId)) return false;
-    std::string cloud = CloudJsonForAppLocked(appId);
-    if (cloud.empty()) return false;
-    AppStats cloudStats;
-    if (!ParseAppStatsJson(cloud, cloudStats)) return false;
+    const auto found = g_cloudBlobByApp.find(appId);
+    if (found == g_cloudBlobByApp.end()) return false;
+    const AppStats& cloudStats = found->second;
     size_t localHad = CountUnlockedAchievements(out.achievements);
     size_t cloudHad = CountUnlockedAchievements(cloudStats.achievements);
     if (!haveLocal) {
-        out = std::move(cloudStats);
+        out = cloudStats;
     } else {
         MergePlaytime(out.playtime, cloudStats.playtime);
         // Union-merge achievements (unlocks are monotonic -- never let a local copy
@@ -1504,7 +1517,7 @@ static bool MergeCloudBlobLocked(uint32_t appId, AppStats& out, bool haveLocal) 
         ReconcileAchievementBits(out.stats, out.achievements);
         // Schema is descriptive; adopt cloud's only when we hold none.
         if (out.schema.empty() && !cloudStats.schema.empty())
-            out.schema = std::move(cloudStats.schema);
+            out.schema = cloudStats.schema;
     }
     g_cloudBlobMerged.insert(appId);
     size_t haveAfter = CountUnlockedAchievements(out.achievements);
@@ -1574,11 +1587,8 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
     // empty playtime can't regress account-wide minutes. Skipped on bypassDiskMerge.
     if (pushCloud && !bypassDiskMerge) {
         auto it = g_cloudBlobByApp.find(appId);
-        if (it != g_cloudBlobByApp.end() && !it->second.empty()) {
-            AppStats cloudPrior;
-            if (ParseAppStatsJson(it->second, cloudPrior))
-                MergePlaytime(merged.playtime, cloudPrior.playtime);
-        }
+        if (it != g_cloudBlobByApp.end())
+            MergePlaytime(merged.playtime, it->second.playtime);
     }
 
     std::string json = BuildAppStatsJson(merged);
@@ -1595,16 +1605,20 @@ static void WriteAppStats(uint32_t appId, const AppStats& stats, bool pushCloud,
 
     if (pushCloud) {
         // Flag account blob for coalesced push.
-        g_cloudBlobByApp[appId] = json;
+        g_cloudBlobByApp[appId] = merged;
         g_accountBlobDirty = true;
+        g_cloudDirtyApps.insert(appId);
+        ++g_cloudRevisions[appId];
     }
 }
 
 // Push account blob if dirty. Serialized, detached worker (curl blocks).
 static void PushAccountBlobIfDirty() {
     CloudPushAllFn push;
-    std::unordered_map<uint32_t, std::string> snapshot;
+    CloudStats snapshot;
     uint32_t snapshotAccountId;
+    std::unordered_set<uint32_t> resets;
+    std::unordered_map<uint32_t, uint64_t> revisions;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_accountBlobDirty || !g_cloudPushAll) return;
@@ -1612,21 +1626,64 @@ static void PushAccountBlobIfDirty() {
         snapshotAccountId = g_accountIdProvider();
         if (snapshotAccountId == 0) return;
         push = g_cloudPushAll;
-        snapshot = g_cloudBlobByApp;     // copy under lock
+        for (const auto app : g_cloudDirtyApps) {
+            snapshot.emplace(app, g_cloudBlobByApp.at(app));
+            revisions.emplace(app, g_cloudRevisions.at(app));
+        }
         g_accountBlobDirty = false;       // clear before releasing (re-set on later change)
+        g_cloudDirtyApps.clear();
+        for (const auto& [app, stats] : snapshot)
+            if (g_resetApps.count(app)) resets.insert(app);
     }
-    std::thread([push = std::move(push), snapshot = std::move(snapshot), snapshotAccountId]() {
+#ifdef CR_STATS_TESTING
+    g_pendingPushes.fetch_add(1);
+#endif
+    std::thread([push = std::move(push), snapshot = std::move(snapshot), snapshotAccountId,
+                 resets = std::move(resets), revisions = std::move(revisions)]() mutable {
+#ifdef CR_STATS_TESTING
+        struct Completed {
+            ~Completed() {
+                {
+                    std::lock_guard<std::mutex> lock(g_pushCompletionMutex);
+                    g_pendingPushes.fetch_sub(1);
+                }
+                g_pushCompletion.notify_all();
+            }
+        } completed;
+#endif
         std::lock_guard<std::mutex> pushLock(g_pushInFlightMutex);
         {
-    std::unique_lock<std::mutex> lock(g_mutex);
+            std::unique_lock<std::mutex> lock(g_mutex);
             uint32_t currentAcct = g_accountIdProvider ? g_accountIdProvider() : 0;
             if (currentAcct != snapshotAccountId) {
                 LOG("[Stats] PushAccountBlob ABORTED: account switched %u -> %u between snapshot and push",
                     snapshotAccountId, currentAcct);
                 return;
             }
+            for (auto it = snapshot.begin(); it != snapshot.end();) {
+                if (g_cloudRevisions[it->first] != revisions.at(it->first)) {
+                    resets.erase(it->first);
+                    it = snapshot.erase(it);
+                } else ++it;
+            }
+            if (snapshot.empty()) return;
         }
-        push(snapshot);
+        const bool succeeded = push(snapshotAccountId, snapshot, resets);
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (!g_accountIdProvider || g_accountIdProvider() != snapshotAccountId) return;
+            if (succeeded) {
+                for (const auto app : resets)
+                    if (g_cloudRevisions[app] == revisions.at(app)) g_resetApps.erase(app);
+                return;
+            }
+            for (const auto& [app, stats] : snapshot) {
+                if (g_cloudRevisions[app] != revisions.at(app)) continue;
+                g_cloudBlobByApp[app] = stats;
+                g_cloudDirtyApps.insert(app);
+            }
+            g_accountBlobDirty = !g_cloudDirtyApps.empty();
+        }
     }).detach();
 }
 
@@ -1794,7 +1851,7 @@ void ResetStats(uint32_t appId) {
 // Migrate legacy per-app blobs into the consolidated account blob.
 // The old layout only exists for accounts upgraded from 2.3.x, so probe each account
 // once and remember it: an empty account blob otherwise makes every launch download
-// one stats.json per app, which burns WebDAV request quotas (Jianguoyun 503s).
+// one stats.json per app, which adds repeated remote requests.
 static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
     CloudPullLegacyFn pullLegacy;
     std::vector<uint32_t> missing;
@@ -1825,8 +1882,10 @@ static void MigrateLegacyBlobs(const std::vector<uint32_t>& appIds) {
         std::lock_guard<std::mutex> lock(g_mutex);
         // Re-check: another path may have populated it while we were off-lock.
         if (g_cloudBlobByApp.find(appId) != g_cloudBlobByApp.end()) continue;
-        g_cloudBlobByApp[appId] = legacy;
+        g_cloudBlobByApp[appId] = std::move(parsed);
         g_accountBlobDirty = true;
+        g_cloudDirtyApps.insert(appId);
+        ++g_cloudRevisions[appId];
         LOG("[Stats] Migrated legacy per-app blob for app %u (forever=%u)",
             appId, parsed.playtime.minutesForever);
     }
@@ -2030,7 +2089,7 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
     }
     // One network read for the whole account, not one per app. GetOrCreate then
     // reads each app's entry from the cached blob (no further network).
-    bool blobOk = RefreshCloudBlobCache();
+    bool blobOk = RefreshCloudBlobCache(appIds);
     // Recover stats stranded under the old per-app cloud layout. When the blob read
     // failed (server busy/offline) don't fan out one download per app into the storm.
     if (blobOk)
@@ -2044,14 +2103,16 @@ void SeedApps(const std::vector<uint32_t>& appIds) {
         if (appId == 0) continue;
         GetOrCreate(appId);  // merges cached cloud blob + imports native + loads local
     }
-    // Write .bin files for SLSsteam's NO_CONNECTION fallback.
+    // Materialize the native statistics cache.
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         for (uint32_t appId : appIds) {
             if (appId == 0) continue;
             auto it = g_cache.find(appId);
-            if (it != g_cache.end())
+            if (it != g_cache.end()) {
                 ExportNativeStats(appId, it->second);
+
+            }
         }
     }
     // SeedApps also materializes imported native stats; flush the account blob
@@ -2138,15 +2199,15 @@ void RetryNativeImportsAfterLogin() {
 std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
     std::vector<uint32_t> changed;
     // One network read for the whole account, then iterate from the cache.
-    if (!RefreshCloudBlobCache()) return changed;
+    if (!RefreshCloudBlobCache(appIds)) return changed;
     for (uint32_t appId : appIds) {
         if (appId == 0) continue;
 
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_resetApps.count(appId)) continue;
-        AppStats cloudStats;
-        std::string cloud = CloudJsonForAppLocked(appId);
-        if (cloud.empty() || !ParseAppStatsJson(cloud, cloudStats)) continue;
+        const auto found = g_cloudBlobByApp.find(appId);
+        if (found == g_cloudBlobByApp.end()) continue;
+        const AppStats& cloudStats = found->second;
         // Hydrate from disk first -- operator[] would default-construct empty and wipe on push.
         auto cacheIt = g_cache.find(appId);
         if (cacheIt == g_cache.end()) {
@@ -2169,14 +2230,16 @@ std::vector<uint32_t> RefreshFromCloud(const std::vector<uint32_t>& appIds) {
         if (ReconcileAchievementBits(cur.stats, cur.achievements)) { achChanged = true; statChanged = true; }
         bool playtimeChanged = (cur.playtime.minutesForever != before.minutesForever ||
                                 cur.playtime.lastPlayedTime != before.lastPlayedTime);
+        const bool schemaChanged = cur.schema.empty() && !cloudStats.schema.empty();
+        if (schemaChanged) cur.schema = cloudStats.schema;
         // Another device advanced this app -> persist locally and report.
-        if (playtimeChanged || achChanged || statChanged) {
+        if (playtimeChanged || achChanged || statChanged || schemaChanged) {
             // The crc is the sync token Steam echoes; recompute it when the data
             // changed or it stops matching what we serve.
             if (achChanged || statChanged)
                 cur.crcStats = ComputeCrcLocked(cur);
             WriteAppStats(appId, cur, false);
-            if (achChanged || statChanged)
+            if (achChanged || statChanged || schemaChanged)
                 ExportNativeStats(appId, cur);
             changed.push_back(appId);
             LOG("[Stats] Cloud advanced app %u: forever %u -> %u (win=%u mac=%u linux=%u) ach=%d stat=%d",
@@ -2431,10 +2494,13 @@ std::vector<uint32_t> GetTrackedApps() {
     return out;
 }
 
-std::unordered_set<uint32_t> ConsumeResetApps() {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    return std::move(g_resetApps);
+#ifdef CR_STATS_TESTING
+bool WaitForCloudPushesForTesting(uint32_t timeoutMs) {
+    std::unique_lock<std::mutex> lock(g_pushCompletionMutex);
+    return g_pushCompletion.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+        [] { return g_pendingPushes.load() == 0; });
 }
+#endif
 
 void FlushAll() {
     {

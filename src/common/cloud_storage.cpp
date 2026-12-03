@@ -543,19 +543,25 @@ static void ClearMissingMetadataPath(const std::string& path) {
 bool UploadCloudMetadataText(uint32_t accountId, uint32_t appId,
                                      const char* name,
                                      const std::string& content) {
+    return UploadCloudMetadataBytes(accountId, appId, name,
+        std::vector<uint8_t>(content.begin(), content.end()));
+}
+
+bool UploadCloudMetadataBytes(uint32_t accountId, uint32_t appId,
+                                      const char* name,
+                                      const std::vector<uint8_t>& content) {
     if (!g_provider || !g_provider->IsAuthenticated()) return false;
     std::string path = CloudMetadataPath(accountId, appId, name);
     const uint8_t emptyByte = 0;
     const uint8_t* data = content.empty()
         ? &emptyByte
-        : reinterpret_cast<const uint8_t*>(content.data());
+        : content.data();
     bool uploaded = g_provider->Upload(path, data, content.size());
     if (uploaded) ClearMissingMetadataPath(path);
     return uploaded;
 }
 
-// Queue an upload on the cloud work queue: thread-safe, unlike the sync variant
-// which races other curl calls off the work thread (libcurl init isn't reentrant).
+// Queue an upload on the cloud work queue with its transfer retry policy.
 void UploadCloudMetadataTextAsync(uint32_t accountId, uint32_t appId,
                                   const char* name, const std::string& content) {
     if (!g_provider) return;

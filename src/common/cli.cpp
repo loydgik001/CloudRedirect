@@ -11,6 +11,7 @@
 #include "file_util.h"
 #include "json.h"
 #include "log.h"
+#include "stats_binary.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +26,7 @@
 #include <thread>
 #include <atomic>
 #include <algorithm>
+#include <charconv>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -756,7 +758,7 @@ std::string CmdListBlobs(const std::string& provider, const std::string& account
 
 static std::string ReadSyncPath();
 
-// Search cloud for all stats.json files; returns JSON array of {account_id, app_id, content}.
+// Return the statistics format selected by each game's cloud account entry.
 std::string CmdListAllStats(const std::string& provider) {
     std::string tokenPath = provider == "folder" || provider == "local"
         ? ReadSyncPath() : GetTokenPath(provider);
@@ -775,6 +777,25 @@ std::string CmdListAllStats(const std::string& provider) {
         prov->Shutdown();
         return JsonError("Not authenticated");
     }
+    struct CloseProvider {
+        ICloudProvider& provider;
+        ~CloseProvider() { provider.Shutdown(); }
+    } close{*prov};
+
+    auto numericId = [](const std::string& value, bool allowZero = false) {
+        uint32_t number = 0;
+        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), number);
+        return parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() &&
+            (allowZero || number != 0) && std::to_string(number) == value;
+    };
+    auto metadataPath = [&](const std::string& path) {
+        const auto first = path.find('/');
+        if (first == std::string::npos) return false;
+        const auto second = path.find('/', first + 1);
+        return second != std::string::npos && path.substr(second + 1) == "stats.json" &&
+            numericId(path.substr(0, first)) &&
+            numericId(path.substr(first + 1, second - first - 1), true);
+    };
 
     bool supported = false;
     auto hits = prov->SearchByName("stats.json", &supported);
@@ -782,28 +803,21 @@ std::string CmdListAllStats(const std::string& provider) {
     if (!supported) {
         // Providers without server-side search (S3/R2/local): enumerate the
         // bucket and fetch every stats.json ourselves.
-        const std::string suffix = "/stats.json";
         std::vector<ICloudProvider::FileInfo> files;
         bool complete = false;
         if (!prov->ListChecked("", files, &complete) || !complete) {
-            prov->Shutdown();
             return JsonError("Failed to read complete statistics inventory");
         }
         for (const auto& f : files) {
-            if (f.path.size() < suffix.size() ||
-                f.path.compare(f.path.size() - suffix.size(), suffix.size(), suffix) != 0)
-                continue;
+            if (!metadataPath(f.path)) continue;
             ICloudProvider::SearchHit hit;
             hit.path = f.path;
             if (!prov->Download(f.path, hit.content)) {
-                prov->Shutdown();
                 return JsonError("Failed to download statistics: " + f.path);
             }
             hits.push_back(std::move(hit));
         }
     }
-
-    prov->Shutdown();
 
     const std::string accountScope = "0";
     std::unordered_set<std::string> seen;  // "<account>/<app>"
@@ -828,10 +842,9 @@ std::string CmdListAllStats(const std::string& provider) {
     for (int pass = 0; pass < 2; ++pass) {
         for (const auto& h : hits) {
             // h.path is "<accountId>/<appId>/stats.json".
+            if (!metadataPath(h.path)) continue;
             size_t s1 = h.path.find('/');
-            if (s1 == std::string::npos) continue;
             size_t s2 = h.path.find('/', s1 + 1);
-            if (s2 == std::string::npos) continue;
             std::string accountId = h.path.substr(0, s1);
             std::string appId = h.path.substr(s1 + 1, s2 - s1 - 1);
             bool isAccountBlob = (appId == accountScope);
@@ -845,7 +858,35 @@ std::string CmdListAllStats(const std::string& provider) {
                 if (root.type != Json::Type::Object) continue;
                 for (const auto& [appIdStr, appVal] : root.objVal) {
                     if (appIdStr == accountScope) continue;
-                    emit(accountId, appIdStr, Json::Stringify(appVal));
+                    if (!numericId(appIdStr) || appVal.type != Json::Type::Object)
+                        return JsonError("Invalid account statistics entry: " + h.path);
+                    const auto& mode = appVal["achievement_sync_mode"];
+                    if (!appVal.has("achievement_sync_mode") ||
+                        (mode.type == Json::Type::String && mode.str() == "json")) {
+                        emit(accountId, appIdStr, Json::Stringify(appVal));
+                        continue;
+                    }
+                    if (mode.type != Json::Type::String || mode.str() != "binary")
+                        return JsonError("Invalid achievement sync format: " + h.path + ":" + appIdStr);
+                    const auto binaryPath = accountId + "/" + appIdStr + "/stats.bin";
+                    std::vector<uint8_t> bytes;
+                    if (!prov->Download(binaryPath, bytes))
+                        return JsonError("Failed to download binary statistics: " + binaryPath);
+                    uint32_t app = 0;
+                    std::from_chars(appIdStr.data(), appIdStr.data() + appIdStr.size(), app);
+                    StatsStore::AppStats decoded{};
+                    if (!StatsBinary::Decode(app, bytes, decoded))
+                        return JsonError("Invalid binary statistics: " + binaryPath);
+                    auto displayed = Json::Parse(StatsStore::BuildAppStatsJson(decoded));
+                    // The account record remains the source of playtime only.
+                    // A former JSON achievement snapshot must not join this one.
+                    if (appVal.has("playtime")) {
+                        if (appVal["playtime"].type != Json::Type::Object)
+                            return JsonError("Invalid playtime statistics: " + h.path + ":" + appIdStr);
+                        displayed.objVal["playtime"] = appVal["playtime"];
+                    }
+                    displayed.objVal["achievement_sync_mode"] = Json::String("binary");
+                    emit(accountId, appIdStr, Json::Stringify(displayed));
                 }
             } else {
                 emit(accountId, appId, content);

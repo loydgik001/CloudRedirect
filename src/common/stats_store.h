@@ -10,19 +10,6 @@
 
 namespace StatsStore {
 
-// Account-wide blob callbacks (one read/write for all apps, not per-app).
-using CloudPullAllFn =
-    std::function<bool(std::unordered_map<uint32_t, std::string>& out)>;
-using CloudPushAllFn =
-    std::function<void(const std::unordered_map<uint32_t, std::string>& all)>;
-// Read one legacy per-app blob for migration into the account blob.
-using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
-// Read one legacy Playtime/<appId>.bin for migration recovery.
-using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
-void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
-                      CloudPullLegacyFn pullLegacy = nullptr,
-                      CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
-
 // Merge strategies for stat values (mirrors Steam's resolution_method + type_int).
 enum class StatMerge : uint8_t {
     Overwrite  = 0,  // last-writer-wins (resolution_method=3 or unknown)
@@ -82,12 +69,29 @@ struct PlaytimeData {
 };
 
 struct AppStats {
-    uint32_t crcStats;  // CRC of the stats data, must match client
+    uint32_t crcStats = 0;  // CRC of the stats data, must match client
     std::vector<StatEntry> stats;
     std::vector<AchievementBlock> achievements;
     PlaytimeData playtime;
     std::vector<uint8_t> schema; // raw KV binary blob
 };
+
+// Cloud snapshots retain schema bytes across the selected transport format.
+using CloudStats = std::unordered_map<uint32_t, AppStats>;
+using CloudPullAllFn = std::function<bool(uint32_t accountId,
+    const std::vector<uint32_t>& appIds, CloudStats& out)>;
+using CloudPushAllFn = std::function<bool(uint32_t accountId, const CloudStats& all,
+    const std::unordered_set<uint32_t>& resetApps)>;
+using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
+using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
+    CloudPullLegacyFn pullLegacy = nullptr,
+    CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);
+
+// JSON persistence and the common merge rules used by both cloud formats.
+bool ParseAppStatsJson(const std::string& content, AppStats& out);
+std::string BuildAppStatsJson(const AppStats& stats);
+void MergeAppStats(AppStats& base, const AppStats& incoming);
 
 // steamPath: used for localconfig.vdf reconciliation and native blob import.
 void Init(const std::string& storageRoot, const std::string& steamPath);
@@ -177,9 +181,9 @@ void FlushAll();
 // Merge two app-stats JSONs (monotonic playtime, union achievements).
 std::string MergeAppStatsJson(const std::string& base, const std::string& incoming);
 
-// Consume the set of apps whose stats were intentionally reset this session.
-// The push path should replace (not merge) these entries in the cloud blob.
-// Returns the set and clears it atomically under the store lock.
-std::unordered_set<uint32_t> ConsumeResetApps();
+// Wait for already scheduled cloud publications; used by offline lifecycle tests.
+#ifdef CR_STATS_TESTING
+bool WaitForCloudPushesForTesting(uint32_t timeoutMs);
+#endif
 
 } // namespace StatsStore

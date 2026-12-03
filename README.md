@@ -17,7 +17,7 @@ preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
 ## Releases
 
-Version **2.6.13** plugin packages contain only:
+Version **2.6.14** plugin packages contain only:
 
 - `cloud_redirect.dll`
 - `cloud_redirect.dll.sha256`
@@ -84,6 +84,25 @@ A live provider upload, download and delete round trip has been verified.
 Gameplay synchronization and restoration between two machines remain
 unverified.
 
+### Achievement upload format
+
+`achievement_sync_mode` selects `json` (default) or `binary` for future achievement
+uploads on every provider. Binary uploads store statistics, unlocked achievements
+and any locally available definitions in a per-game `stats.bin`; playtime remains
+in the account `stats.json` with its existing per-device merge rules.
+
+Each game's account JSON entry records its uploaded `achievement_sync_mode`.
+Downloads follow that entry, independently of the receiving device's setting;
+entries without the field use JSON. A successful binary upload changes only that
+game's entry to `binary` and removes its inline statistics and achievements.
+Other games remain unchanged. The common layer defines logical metadata keys;
+provider adapters own the physical storage layout. Restart Steam to apply a
+changed upload setting.
+
+An unreadable account index is treated as empty and rebuilt from the games in
+the current upload. Other games regain their index entries on a later upload;
+their existing payload files remain in storage.
+
 ### WebDAV
 
 The host writes `"provider":"webdav"` and sets `token_path` to its credentials
@@ -132,4 +151,4 @@ routing, active game transfers, provider operations and the host CLI.
 Linux core sources remain available for native integration. Desktop packaging
 and a standalone Linux launcher are not maintained by this fork.
 
-See [v2.6.13 release notes](docs/releases/v2.6.13.md).
+See [v2.6.14 release notes](docs/releases/v2.6.14.md).
