@@ -51,102 +51,27 @@ the user's Roaming AppData files. Without it, the usual CloudRedirect
 configuration directory is used. Folder statistics read the configured
 `sync_path`, rather than treating a credential-file path as a folder.
 
-## Steam760 management interface, version 2
+## Steam760 capability and management ownership
 
-A host must find all four exports and require API version **2** before calling
-`Start`. The version query and complete exports confirm the current interface
-contract. Supported product variants are the upstream original DLL without 760
-management and this modified DLL with the complete current interface. Unreleased
-development DLLs are not compatibility or migration targets.
+Hosts query the installed DLL through its existing CLI entry point:
 
-```cpp
-uint32_t CR_Steam760GetApiVersion();
-int32_t CR_Steam760Start(const char* steamPath, const char* helperPath,
-                       const char* requestJson, uint32_t requestLen,
-                       uint64_t* operationId);
-int32_t CR_Steam760Poll(uint64_t operationId, char* resultJson,
-                      uint32_t capacity, uint32_t* required);
-bool CR_Steam760Release(uint64_t operationId);
+```text
+host --cli provider-info steam760
 ```
 
-`steamPath`, `helperPath` and request bytes use UTF-8. Paths must be absolute;
-`steamPath` identifies the Steam installation and `helperPath` identifies the
-host's independently installed `cloud760_tool.exe`. They may be in different
-directories and contain spaces or non-ASCII characters. The DLL never searches
-beside itself for a helper.
+A supported Windows DLL returns `success:true`, `provider:"steam760"`,
+`layout:"files"` and `requires_steam_session:true`. This command does not
+initialize the provider or connect to Steam. Run it in a short-lived host worker
+and inspect the JSON result and exit code. Recheck after installation, removal,
+path changes or external DLL replacement before presenting the native
+`steam760` synchronization option. A release name or repository selection does
+not establish the installed DLL's capabilities.
 
-`requestLen` is the exact byte count without a terminating NUL and may not
-exceed 4 MiB. The DLL validates the process/transport arguments. The helper
-strictly parses business JSON before connecting to Steam; a malformed business
-request is reported in its result. `Start` does not wait for Steam IPC. On
-success it returns pending and a nonzero operation ID.
-
-| Value | Constant | Meaning |
-| --- | --- | --- |
-| 0 | `CR_STEAM760_PENDING` | Operation is still running. |
-| 1 | `CR_STEAM760_READY` | Result was copied to the host buffer. |
-| -1 | `CR_STEAM760_INVALID_ARGUMENT` | Invalid process or transport argument. |
-| -2 | `CR_STEAM760_NOT_FOUND` | Unknown or released operation ID. |
-| -3 | `CR_STEAM760_START_FAILED` | Operation could not be started. |
-| -4 | `CR_STEAM760_BUFFER_TOO_SMALL` | Allocate `required` bytes and poll again. |
-
-`required` includes the terminating NUL. A null buffer with zero capacity
-queries the required result size. Results up to 64 MiB remain available until
-released. Release every operation after consuming its result. Releasing a
-pending operation cancels it. The DLL uses a Windows Job with kill-on-close,
-so exiting the worker also ends its helper. `CR_Shutdown` reclaims outstanding
-operations. `Poll` cancels an operation after 120 seconds; hosts must continue
-polling or explicitly release it. Polling checks process state without waiting
-for Steam IPC. Cancellation permits up to one second for process teardown.
-
-### Requests and results
-
-```json
-{"operation":"list"}
-{"operation":"list","game_app_id":264710}
-{"operation":"quota"}
-{"operation":"delete","account_id":123,"files":["st/264710/slot1.sav"]}
-{"operation":"clear-game","account_id":123,"game_app_id":264710}
-{"operation":"clear-all","account_id":123}
-```
-
-Each line is a separate request. A game ID is a positive uint32 excluding
-760. It is mandatory for `clear-game` and optional only for `list`.
-`clear-game` and filtered lists match exactly `st/<game_app_id>/`; game 12 does
-not select `st/123/`, screenshots or unprefixed legacy files. `delete` uses full
-filenames and can explicitly select legacy files. `clear-all` selects every
-enumerated 760 file, including unrelated screenshots and legacy entries; an
-omitted game ID never implies this operation.
-
-Unknown and duplicate fields, malformed JSON, invalid combinations, NUL in
-filenames and invalid game IDs are rejected by the helper before Steam loads.
-Deletion snapshots filenames and verifies the supplied account before accessing
-files. Each successful server deletion is confirmed against a fresh inventory.
-Individual failures retain the completed results.
-
-Steam must already be running and logged in. The helper sets its own
-`SteamAppId` and `SteamGameId` to 760 before loading the installation's
-`steamclient64.dll`, then verifies `SteamUtils010::GetAppID()==760` before
-obtaining RemoteStorage. No Steamworks redistributable is bundled.
-
-Results contain `app_id:760` and an `ok` flag. Deletion results report accepted
-and failed counts and a result for each file. **Accepted** confirms the server
-deletion and the filename's absence from the server inventory. Preserve 64-bit
-quota, size and timestamp values in the host.
-
-Request and result use dedicated files between the DLL and helper. Steam
-runtime stdout is not a JSON channel. The helper can report `ok:false` even
-when its process successfully wrote a result, so inspect the result itself.
-
-### Capability-gated host presentation
-
-Only the actual installed DLL with version 2 and all three operation exports
-supports this host contract. The selected release repository, a matching
-version string or the presence of a helper are not capability evidence. A host
-must recheck after installation, removal, path changes or external DLL changes.
-The upstream original DLL and failed contract probes must hide the 760 route, page, entry and
-storage option and reject business calls. Do not change an active `steam760`
-provider silently when replacing the DLL.
+FlSteamLua owns, starts and stops its separate 760 management executable.
+Its management operations do not pass through the CloudRedirect DLL. The DLL
+owns live game synchronization and its native providers; it has no management
+process API or dependency on a host executable. Hosts can also use the common
+provider file interface below for account-checked game-file operations.
 
 ## Steam760 metadata provider
 
@@ -155,7 +80,18 @@ own metadata. The DLL owns a Steam UnifiedMessages connection and HTTP transfers
 Hosts write the absolute UTF-8 `steam_path` in `config.json`.
 `provider:"steam760"` enables core synchronization. Game upload requests hand
 their payloads to the core, which performs the server upload and commit within
-the game's server batch. The API-v2 helper interface serves host management.
+the game's server batch.
+Game uploads use `Cloud.ClientBeginFileUpload` and `Cloud.ClientCommitFileUpload`
+so the original save timestamp and platform mask are preserved. The core sends
+the requested HTTP blocks itself. Downloads unpack Steam's single-entry `z`
+ZIP transport wrapper when wire and raw sizes differ, then verify the raw size
+and SHA-1; ZIP files used as game saves retain their original bytes.
+
+Conflict choices, exit-sync and nonblocking batch-completion notifications use
+Steam's existing notification transport after rewriting the 760 route. These
+callbacks must not open another Steam pipe and wait on the same dispatcher.
+Batch completion still validates local pending/failed operations before sending;
+the blocking completion RPC continues to require the server's response.
 
 Logical provider keys map to `cr/<accountId>/<appId>/<file>` in AppID 760.
 The consolidated achievements/statistics/playtime blob is
@@ -227,4 +163,5 @@ A host can use this contract for common browsing, file details, export, backup
 and restore. Repository-only operations that require manifests, change numbers
 or content-addressed blobs apply only when `layout` is `repository`. A provider
 requiring a Steam session must remain running and signed in during its remote
-operations. Delete acceptance retains the native meaning described above.
+operations. For Steam760, a successful non-batch deletion is confirmed by a
+fresh server inventory that no longer includes the filename.

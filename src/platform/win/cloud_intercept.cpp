@@ -6,6 +6,7 @@
 #include "app_state.h"
 #include "protobuf.h"
 #include "steam760_rpc.h"
+#include "steam760_notifications.h"
 #include "steam760_runtime.h"
 #include "parental_bypass.h"
 #include "steam_kv_injector.h"
@@ -2003,6 +2004,19 @@ static bool ParseSteam760Body(void* bodyObj, const std::vector<uint8_t>& bytes) 
                              static_cast<int>(bytes.size())) != 0;
 }
 
+static Steam760::NotificationAccess Steam760NotificationAccess() {
+    const auto account = GetAccountId();
+    return {TrySerializeSteam760Body, ParseSteam760Body, IsNamespaceApp,
+        [account](uint32_t app, const std::vector<uint8_t>& bytes) {
+            return Steam760Runtime::ValidateCompletion(app, account,
+                PB::Parse(bytes.data(), bytes.size()));
+        },
+        [account](uint32_t app, const std::vector<uint8_t>& bytes) {
+            Steam760Runtime::FinishCompletion(app, account,
+                PB::Parse(bytes.data(), bytes.size()));
+        }};
+}
+
 // SEH-safe header field writing
 static bool SEH_WriteResponseHeader(void* respHeader, int32_t eresult = 1) {
     __try {
@@ -2784,9 +2798,15 @@ static bool __fastcall NotificationWrapperHook(void* thisptr, const char* method
             body = SEH_ReadMsgField(request, off);
         else if (!ProbeWrapperBodyOff(methodName, request, &off, &body, &bytes))
             return g_originalSlot8(thisptr, methodName, request);
-        const auto result = ActiveSteam760(methodName, body, SEH_ReadMsgField(request, off - 8));
-        if (!result) return g_originalSlot8(thisptr, methodName, request);
-        return result->eresult == kEResultOK;
+        void* header = SEH_ReadMsgField(request, off - 8);
+        return Steam760::DispatchNotification(methodName, body, header, nullptr,
+            Steam760NotificationAccess(),
+            [&] { return g_originalSlot8(thisptr, methodName, request); },
+            [&]() -> std::optional<int32_t> {
+                const auto result = ActiveSteam760(methodName, body, header);
+                if (!result) return std::nullopt;
+                return result->eresult;
+            });
     }
 
     if (!request) {
@@ -2889,10 +2909,14 @@ static bool __fastcall NotificationDirectHook(void* thisptr, const char* methodN
     }
 
     if (UsesSteam760()) {
-        const auto result = ActiveSteam760(methodName, bodyObj);
-        if (!result) return g_originalSlot7(thisptr, methodName, bodyObj, flags);
-        if (flags) { flags[2] = 1; flags[3] = result->eresult; }
-        return result->eresult == kEResultOK;
+        return Steam760::DispatchNotification(methodName, bodyObj, nullptr, flags,
+            Steam760NotificationAccess(),
+            [&] { return g_originalSlot7(thisptr, methodName, bodyObj, flags); },
+            [&]() -> std::optional<int32_t> {
+                const auto result = ActiveSteam760(methodName, bodyObj);
+                if (!result) return std::nullopt;
+                return result->eresult;
+            });
     }
 
     uint32_t realAppId = CheckNotificationNamespaceApp(methodName, bodyObj);

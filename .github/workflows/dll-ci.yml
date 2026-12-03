@@ -37,7 +37,7 @@ jobs:
       - name: Build native plugin and Steam760 tests
         run: cmake --build build --config Release --parallel 2
 
-      - name: Test Steam760 protocol and native API
+      - name: Test Steam760 protocol, providers and host CLI
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Stage DLL and checksum

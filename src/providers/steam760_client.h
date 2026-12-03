@@ -40,6 +40,8 @@ public:
               File* metadata = nullptr);
     bool Write(const std::string& name, const uint8_t* data, size_t length,
                uint64_t batchId = 0);
+    bool WriteGame(const std::string& name, const std::vector<uint8_t>& bytes,
+                   uint64_t timestamp, uint32_t platforms, uint64_t batchId);
     bool Delete(const std::string& name, uint64_t batchId = 0);
 
 private:

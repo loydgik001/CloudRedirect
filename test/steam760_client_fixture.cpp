@@ -201,6 +201,10 @@ struct Batch {
 std::map<uint64_t, Response> responses;
 std::map<uint64_t, Batch> batches;
 std::map<std::string, uint64_t> pendingUploads;
+std::map<std::string, uint64_t> pendingTimestamps;
+std::map<std::string, uint64_t> remoteTimestamps;
+std::map<std::string, uint32_t> pendingPlatforms;
+std::map<std::string, uint32_t> remotePlatforms;
 uint64_t nextHandle = 1;
 uint64_t nextBatch = 77;
 std::mutex responseMutex;
@@ -212,7 +216,8 @@ uint64_t SendMethod(void*, const char* method, const void* input,
     const auto request = Fields({static_cast<const char*>(input), size});
     Response response;
     auto& output = response.bytes;
-    const auto appField = name == "Cloud.CommitHTTPUpload#1" || name == "Cloud.Delete#1"
+    const auto appField = name == "Cloud.CommitHTTPUpload#1" ||
+        name == "Cloud.ClientCommitFileUpload#1" || name == "Cloud.Delete#1"
         ? 2U : 1U;
     if (GetNumber(request, appField) != 760) {
         response.result = 8;
@@ -234,9 +239,11 @@ uint64_t SendMethod(void*, const char* method, const void* input,
             std::string file;
             Bytes(file, 1, {reinterpret_cast<const char*>(utf8.data()), utf8.size()});
             Bytes(file, 2, Sha1(path));
-            Number(file, 3, 1700000000);
+            const std::string filename(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+            Number(file, 3, remoteTimestamps.contains(filename) ? remoteTimestamps.at(filename) : 1700000000);
             if (fs::file_size(path)) Number(file, 4, fs::file_size(path));
             Number(file, 5, 0);
+            Number(file, 6, remotePlatforms.contains(filename) ? remotePlatforms.at(filename) : 0xffffffff);
             Bytes(output, 2, file);
         }
     } else if (name == "Cloud.BeginAppUploadBatch#1") {
@@ -249,6 +256,47 @@ uint64_t SendMethod(void*, const char* method, const void* input,
         batches.emplace(id, std::move(batch));
         Number(output, 1, id);
         Number(output, 4, 123);
+    } else if (name == "Cloud.ClientBeginFileUpload#1") {
+        const auto filename = GetBytes(request, 6);
+        const auto batchId = GetNumber(request, 13);
+        const auto batch = batches.find(batchId);
+        if (GetNumber(request, 2) != GetNumber(request, 3) ||
+            GetBytes(request, 4).size() != 20 ||
+            (batchId && (batch == batches.end() || !batch->second.uploads.contains(filename)))) {
+            response.result = 8;
+        } else {
+            pendingUploads[filename] = batchId;
+            pendingTimestamps[filename] = GetNumber(request, 5);
+            pendingPlatforms[filename] = static_cast<uint32_t>(GetNumber(request, 7));
+            const auto addBlock = [&](uint64_t offset, uint64_t length, bool explicitBody) {
+                std::string block;
+                Bytes(block, 1, "127.0.0.1:" + Narrow(Environment(L"FL_CLOUD760_HTTP_PORT")));
+                Bytes(block, 2, (explicitBody ? "/finalize/" : "/upload/") + UrlPath(filename));
+                Number(block, 3, 0);
+                Number(block, 4, explicitBody ? 3 : 4);
+                std::string header;
+                Bytes(header, 1, "X-Cloud760-Token");
+                Bytes(header, 2, "fixture-upload");
+                Bytes(block, 5, header);
+                header.clear();
+                Bytes(header, 1, "X-Cloud760-Offset");
+                Bytes(header, 2, std::to_string(offset));
+                Bytes(block, 5, header);
+                Number(block, 6, offset);
+                Number(block, 7, length);
+                if (explicitBody) Bytes(block, 8, "fixture-complete");
+                Bytes(output, 2, block);
+            };
+            Number(output, 1, 0);
+            const auto length = GetNumber(request, 2);
+            if (Control("upload_blocks.txt") == "multiple") {
+                addBlock(0, length / 2, false);
+                addBlock(length / 2, length - length / 2, false);
+                addBlock(0, 0, true);
+            } else {
+                addBlock(0, length, false);
+            }
+        }
     } else if (name == "Cloud.BeginHTTPUpload#1") {
         const auto filename = GetBytes(request, 3);
         const auto batchId = GetNumber(request, 9);
@@ -258,6 +306,8 @@ uint64_t SendMethod(void*, const char* method, const void* input,
             response.result = 8;
         } else {
             pendingUploads[filename] = batchId;
+            pendingTimestamps[filename] = 1700000000;
+            pendingPlatforms[filename] = 0xffffffff;
             Bytes(output, 3, "127.0.0.1:" + Narrow(Environment(L"FL_CLOUD760_HTTP_PORT")));
             Bytes(output, 4, "/upload/" + UrlPath(filename));
             Number(output, 5, 0);
@@ -266,7 +316,7 @@ uint64_t SendMethod(void*, const char* method, const void* input,
             Bytes(header, 2, "fixture-upload");
             Bytes(output, 6, header);
         }
-    } else if (name == "Cloud.CommitHTTPUpload#1") {
+    } else if (name == "Cloud.CommitHTTPUpload#1" || name == "Cloud.ClientCommitFileUpload#1") {
         const auto filename = GetBytes(request, 4);
         const auto staged = UploadFile(filename);
         const auto pending = pendingUploads.find(filename);
@@ -274,7 +324,10 @@ uint64_t SendMethod(void*, const char* method, const void* input,
             Control("commit_false.txt") != "1" &&
             Environment(L"FL_CLOUD760_COMMIT_FALSE") != L"1" &&
             pending != pendingUploads.end() &&
-            fs::is_regular_file(staged) && Hex(Sha1(staged)) == GetBytes(request, 3);
+            (Control("upload_blocks.txt") != "multiple" ||
+                fs::is_regular_file(fs::path(staged.wstring() + L".finalized"))) &&
+            fs::is_regular_file(staged) &&
+            (name == "Cloud.ClientCommitFileUpload#1" ? Sha1(staged) : Hex(Sha1(staged))) == GetBytes(request, 3);
         if (committed) {
             if (pending->second) {
                 batches.at(pending->second).committed.insert(filename);
@@ -282,6 +335,8 @@ uint64_t SendMethod(void*, const char* method, const void* input,
                 const auto destination = RemoteFile(filename);
                 fs::create_directories(destination.parent_path());
                 fs::copy_file(staged, destination, fs::copy_options::overwrite_existing);
+                remoteTimestamps[filename] = pendingTimestamps.at(filename);
+                remotePlatforms[filename] = pendingPlatforms.at(filename);
                 fs::remove(staged);
             }
         }
@@ -298,12 +353,15 @@ uint64_t SendMethod(void*, const char* method, const void* input,
                 Environment(L"FL_CLOUD760_BAD_HASH") == L"1") && !sha.empty())
                 sha[0] ^= 0xff;
             Number(output, 1, 760);
+            const auto wireRoot = Environment(L"FL_CLOUD760_WIRE_ROOT");
+            const auto wire = fs::path(wireRoot) / fs::path(std::u8string(filename.begin(), filename.end()));
+            const auto wireSize = !wireRoot.empty() && fs::is_regular_file(wire) ? fs::file_size(wire) : fs::file_size(path);
+            if (wireSize) Number(output, 2, wireSize);
             if (fs::file_size(path)) {
-                Number(output, 2, fs::file_size(path));
                 Number(output, 3, fs::file_size(path));
             }
             Bytes(output, 4, sha);
-            Number(output, 5, 1700000000);
+            Number(output, 5, remoteTimestamps.contains(filename) ? remoteTimestamps.at(filename) : 1700000000);
             Number(output, 6, 0);
             Bytes(output, 7, "127.0.0.1:" + Narrow(Environment(L"FL_CLOUD760_HTTP_PORT")));
             Bytes(output, 8, "/download/" + UrlPath(filename));
@@ -344,6 +402,8 @@ uint64_t SendMethod(void*, const char* method, const void* input,
                         const auto destination = RemoteFile(filename);
                         fs::create_directories(destination.parent_path());
                         fs::copy_file(UploadFile(filename), destination, fs::copy_options::overwrite_existing);
+                        remoteTimestamps[filename] = pendingTimestamps.at(filename);
+                        remotePlatforms[filename] = pendingPlatforms.at(filename);
                     }
                     for (const auto& filename : value.deleted) fs::remove(RemoteFile(filename));
                 }
@@ -351,6 +411,8 @@ uint64_t SendMethod(void*, const char* method, const void* input,
             for (const auto& filename : value.uploads) {
                 fs::remove(UploadFile(filename));
                 pendingUploads.erase(filename);
+                pendingTimestamps.erase(filename);
+                pendingPlatforms.erase(filename);
             }
             batches.erase(batch);
         }

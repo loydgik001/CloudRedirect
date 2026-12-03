@@ -9,6 +9,7 @@
 #include "cloud_storage.h"
 #include "http_server.h"
 #include "steam760_client.h"
+#include "steam760_notifications.h"
 
 #include <cstdio>
 #include <cstdarg>
@@ -24,6 +25,7 @@ namespace {
 std::string steamPath;
 uint32_t account = 123;
 int checks = 0;
+constexpr uint64_t SaveTimestamp = 1698765432;
 
 void Check(bool value, const char* description) {
     ++checks;
@@ -145,7 +147,8 @@ CloudIntercept::RpcResult Upload(const std::string& name, const std::vector<uint
     begin.WriteVarint(2, bytes.size());
     begin.WriteVarint(3, bytes.size());
     begin.WriteBytes(4, sha.data(), sha.size());
-    begin.WriteVarint(5, 1700000000);
+    begin.WriteVarint(5, SaveTimestamp);
+    begin.WriteVarint(7, 1); // The game's Windows platform mask.
     begin.WriteString(6, name);
     begin.WriteVarint(13, batchId);
     const auto result = Call(CloudIntercept::RPC_BEGIN_UPLOAD, begin);
@@ -176,6 +179,40 @@ CloudIntercept::RpcResult Complete(uint64_t batchId, const char* method = CloudI
     complete.WriteVarint(2, batchId);
     complete.WriteVarint(3, result);
     return Call(method, complete);
+}
+
+bool NotifyComplete(uint64_t batchId, bool accept = true, uint32_t result = 1) {
+    PB::Writer request;
+    request.WriteVarint(1, 12);
+    request.WriteVarint(2, batchId);
+    request.WriteVarint(3, result);
+    auto bytes = request.Data();
+    Steam760Native::Client client(steamPath); // Existing transport owned by the caller.
+    const auto sent = Steam760::DispatchNotification(
+        "Cloud.CompleteAppUploadBatch#1", &bytes, nullptr, nullptr,
+        {
+            [](void* object, std::vector<uint8_t>& data) {
+                data = *static_cast<std::vector<uint8_t>*>(object);
+                return true;
+            },
+            [](void* object, const std::vector<uint8_t>& data) {
+                *static_cast<std::vector<uint8_t>*>(object) = data;
+                return true;
+            },
+            CloudIntercept::IsNamespaceApp,
+            [](uint32_t app, const std::vector<uint8_t>& data) {
+                return Steam760Runtime::ValidateCompletion(app, 123, PB::Parse(data.data(), data.size()));
+            },
+            [](uint32_t app, const std::vector<uint8_t>& data) {
+                Steam760Runtime::FinishCompletion(app, 123, PB::Parse(data.data(), data.size()));
+            }
+        },
+        [&] { return accept && client.Notify("Cloud.CompleteAppUploadBatch#1", bytes); },
+        []() -> std::optional<int32_t> {
+            throw std::runtime_error("completion notification must not start active IPC");
+        });
+    Check(bytes == request.Data(), "completion notification restores its request");
+    return sent;
 }
 } // namespace
 
@@ -224,20 +261,49 @@ int wmain(int argc, wchar_t** argv) {
         Check(Complete(batch).eresult != 1, "server completion failure reaches game");
         Check(!fs::exists(destination), "failed completion leaves remote unpublished");
         Control("fail_method.txt", "");
-        Check(Complete(batch, "Cloud.CompleteAppUploadBatch#1").eresult == 1, "notification completion uses blocking server confirmation");
+        Check(!NotifyComplete(batch, false), "rejected notification retains batch state");
+        Check(NotifyComplete(batch), "completion notification sends through existing transport");
+        Check(!NotifyComplete(batch), "accepted completion clears local batch state");
         Check(Read(destination) == bytes, "completed batch publishes exact raw save bytes");
+
+        PB::Writer changelist;
+        changelist.WriteVarint(1, 12);
+        changelist.WriteVarint(2, 0);
+        result = Call("Cloud.GetAppFileChangelist#1", changelist);
+        const auto& changelistBytes = result.body.Data();
+        const auto changelistFields = PB::Parse(changelistBytes.data(), changelistBytes.size());
+        const auto* fileInfo = PB::FindField(changelistFields, 2);
+        Check(fileInfo != nullptr, "uploaded file appears in game's server changelist");
+        const auto info = PB::Parse(fileInfo->data, fileInfo->dataLen);
+        const auto* timestamp = PB::FindField(info, 3);
+        const auto* platforms = PB::FindField(info, 6);
+        Check(timestamp && timestamp->varintVal == SaveTimestamp,
+              "server changelist retains original save timestamp");
+        Check(platforms && platforms->varintVal == 1,
+              "server changelist retains game's Windows platform mask");
 
         PB::Writer download;
         download.WriteVarint(1, 12);
         download.WriteString(2, name);
         result = Call(CloudIntercept::RPC_FILE_DOWNLOAD, download);
         Check(result.eresult == 1, "core downloads remote save");
-        Check(Number(result.body, 5) == 1700000000, "download preserves server timestamp");
+        Check(Number(result.body, 5) == SaveTimestamp,
+              "game upload retains original save timestamp through the remote server");
         const auto& downloadedBody = result.body.Data();
         const auto downloadFields = PB::Parse(downloadedBody.data(), downloadedBody.size());
         Check(Http(L"GET", std::string(PB::GetString(downloadFields, 7)),
                     std::string(PB::GetString(downloadFields, 8))) == bytes,
               "game receives downloaded bytes through local server");
+
+        Control("upload_blocks.txt", "multiple");
+        const auto multiBatch = BeginBatch(name);
+        const std::vector<uint8_t> multiBytes{42, 0, 0xff, 1, 5, 9, 2, 4, 10};
+        result = Upload(name, multiBytes, multiBatch);
+        Check(result.eresult == 1 && Complete(multiBatch).eresult == 1,
+              "server-directed file blocks and explicit POST body complete before commit");
+        Check(Read(destination) == multiBytes,
+              "multiple HTTP blocks retain exact bytes and offsets");
+        Control("upload_blocks.txt", "");
 
         const auto failedBatch = BeginBatch(name);
         Control("commit_false.txt", "1");
@@ -245,6 +311,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(result.eresult != 1 || Number(result.body, 1) == 0,
               "server rejected commit cannot report successful game upload");
         Check(Complete(failedBatch).eresult != 1, "failed upload prevents successful completion");
+        Check(!NotifyComplete(failedBatch), "failed upload also prevents completion notification");
         Control("commit_false.txt", "");
         result = Upload(name, bytes, failedBatch);
         Check(result.eresult == 1 && Number(result.body, 1) == 1, "failed file can be retried");
@@ -266,6 +333,25 @@ int wmain(int argc, wchar_t** argv) {
         const auto afterAbort = BeginBatch(name);
         Check(Upload(name, bytes, afterAbort).eresult == 1 && Complete(afterAbort).eresult == 1,
               "new batch works after abort cleanup");
+
+        const auto pendingBatch = BeginBatch(name);
+        PB::Writer pending;
+        const auto pendingSha = Sha1(bytes);
+        pending.WriteVarint(1, 12);
+        pending.WriteVarint(2, bytes.size());
+        pending.WriteVarint(3, bytes.size());
+        pending.WriteBytes(4, pendingSha.data(), pendingSha.size());
+        pending.WriteVarint(5, SaveTimestamp);
+        pending.WriteString(6, name);
+        pending.WriteVarint(13, pendingBatch);
+        Check(Call(CloudIntercept::RPC_BEGIN_UPLOAD, pending).eresult == 1,
+              "upload can remain pending before its local transfer");
+        Check(!NotifyComplete(pendingBatch), "pending upload blocks successful completion notification");
+        Check(NotifyComplete(pendingBatch, true, 2), "explicit abort notification clears pending upload");
+        const auto afterNotificationAbort = BeginBatch(name);
+        Check(Upload(name, bytes, afterNotificationAbort).eresult == 1 &&
+              Complete(afterNotificationAbort).eresult == 1,
+              "new upload works after notification abort cleanup");
 
         Control("account.txt", "124");
         result = Call(CloudIntercept::RPC_FILE_DOWNLOAD, download);

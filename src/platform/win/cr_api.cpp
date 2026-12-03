@@ -12,7 +12,6 @@
 #include "log.h"
 #include "file_util.h"
 #include "http_server.h"
-#include "steam760_api_internal.h"
 #include "steam760_runtime.h"
 
 #include <atomic>
@@ -186,7 +185,6 @@ void CR_DrainPlaytimeUpdates(void) {
 }
 
 void CR_Shutdown(void) {
-    Steam760Jobs::Shutdown();
     if (g_crInitDone.load(std::memory_order_acquire)) {
         LOG("[CR_API] Shutdown requested");
         CloudIntercept::Shutdown();

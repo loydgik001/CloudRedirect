@@ -69,43 +69,6 @@ CR_API void CR_Shutdown(void);
 // Returns true if hooks were installed, false if prerequisites are missing.
 CR_API bool CR_InstallVtableHooks(void);
 
-// Native Steam Cloud 760 file management (Windows x64).
-// Independent of CR_InitCloudSave/provider selection. The host owns and ships
-// cloud760_tool.exe. steamPath and helperPath are absolute UTF-8 paths.
-// requestJson contains 1..4 MiB of UTF-8 bytes, excluding any terminator.
-// Business JSON validation belongs to the helper and is returned in its result.
-enum CR_Steam760Status : int32_t {
-    CR_STEAM760_PENDING = 0,
-    CR_STEAM760_READY = 1,
-    CR_STEAM760_INVALID_ARGUMENT = -1,
-    CR_STEAM760_NOT_FOUND = -2,
-    CR_STEAM760_START_FAILED = -3,
-    CR_STEAM760_BUFFER_TOO_SMALL = -4,
-};
-
-// Hosts must check this exact version and all Start/Poll/Release exports
-// before calling Start to confirm the current host interface contract.
-CR_API uint32_t CR_Steam760GetApiVersion(); // 2
-
-// Starts an isolated helper and returns PENDING or a negative status. Never
-// waits for Steam IPC. On failure *operationId is zero. See README for JSON.
-CR_API int32_t CR_Steam760Start(const char* steamPath, const char* helperPath,
-                              const char* requestJson, uint32_t requestLen,
-                              uint64_t* operationId);
-
-// PENDING: required=0. READY: copies the complete result, including its NUL.
-// BUFFER_TOO_SMALL: required includes NUL; query with nullptr/0 then retry.
-// Completed JSON remains available until Release. "ok":false in that JSON
-// represents an operation failure, including helper exit/timeout errors.
-// Poll observes a 120-second deadline and terminates a timed-out helper.
-CR_API int32_t CR_Steam760Poll(uint64_t operationId, char* resultJson,
-                             uint32_t capacity, uint32_t* required);
-
-// Always release completed or abandoned operations. Cancels a running helper,
-// allowing at most one second for OS teardown after termination. No Steam IPC
-// wait occurs. CR_Shutdown also releases all operations before returning.
-CR_API bool CR_Steam760Release(uint64_t operationId);
-
 // ═══════════════════════════════════════════════════════════════════════════
 // Achievement / Playtime Sync API
 //

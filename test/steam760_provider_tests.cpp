@@ -210,12 +210,42 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     first.Shutdown();
     Check(!first.Download(path, bytes) && !first.IsAuthenticated(), "closed provider refuses new operations");
 }
+
+void RunCompressionDownloads(const fs::path& steam) {
+    const auto remote = fs::path(Environment(L"FL_CLOUD760_STORAGE_ROOT"));
+    Steam760Native::Client client(Utf8(steam));
+    for (const auto* name : {"deflated", "stored", "empty", "native-zip"}) {
+        const std::string path = std::string("compression/") + name;
+        const auto original = Read(remote / path);
+        std::vector<uint8_t> bytes;
+        Steam760Native::File metadata;
+        Check(client.Read(path, bytes, &metadata) &&
+              std::string(bytes.begin(), bytes.end()) == original &&
+              metadata.size == original.size() && metadata.sha.size() == 20,
+              "Steam compression downloads return verified original bytes, including native ZIP saves");
+    }
+    for (const auto* name : {"not-zip", "truncated", "name", "multiple", "size", "hash", "crc", "encrypted", "oversized"}) {
+        const std::string path = std::string("compression/invalid-") + name;
+        const std::vector<uint8_t> untouched{1, 2, 3};
+        auto bytes = untouched;
+        Steam760Native::File metadata{"untouched", 3, 1, untouched};
+        bool rejected = false;
+        try {
+            client.Read(path, bytes, &metadata);
+        } catch (const Steam760Native::Error&) {
+            rejected = true;
+        }
+        Check(rejected && bytes == untouched && metadata.name == "untouched" && metadata.sha == untouched,
+              "invalid Steam compression cannot expose bytes or replace verified metadata");
+    }
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
     try {
         if (argc != 3) throw std::runtime_error("Run through steam760_native_protocol_test.py with an isolated fixture");
         Run(fs::absolute(argv[1]), fs::absolute(argv[2]));
+        RunCompressionDownloads(fs::absolute(argv[2]));
         std::printf("Steam760 direct native provider: %d checks passed\n", checks);
         return 0;
     } catch (const std::exception& error) {

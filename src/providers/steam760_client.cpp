@@ -7,6 +7,7 @@
 
 #include "steam760_client.h"
 #include "coop_yield.h"
+#include "miniz.h"
 
 #include <filesystem>
 
@@ -233,6 +234,32 @@ Bytes Sha1(const Bytes& bytes) {
     return result;
 }
 
+Bytes DecompressCloudFile(const Bytes& downloaded, size_t rawSize) {
+    mz_zip_archive archive{};
+    if (!mz_zip_reader_init_mem(&archive, downloaded.data(), downloaded.size(), 0))
+        throw Error("invalid_cloud_compression");
+    struct CloseArchive {
+        mz_zip_archive& archive;
+        ~CloseArchive() { mz_zip_reader_end(&archive); }
+    } close{archive};
+    mz_zip_archive_file_stat entry{};
+    // Steam's compression wrapper contains one file named "z". The protocol's
+    // distinct raw/wire sizes, rather than a ZIP signature, select this path.
+    if (mz_zip_reader_get_num_files(&archive) != 1 ||
+        !mz_zip_reader_file_stat(&archive, 0, &entry) ||
+        mz_zip_reader_get_filename(&archive, 0, nullptr, 0) != 2 ||
+        std::string_view(entry.m_filename) != "z" ||
+        entry.m_is_directory || entry.m_is_encrypted || !entry.m_is_supported ||
+        entry.m_uncomp_size != rawSize)
+        throw Error("invalid_cloud_compression");
+    Bytes result(rawSize);
+    uint8_t empty = 0;
+    if (!mz_zip_reader_extract_to_mem(&archive, 0,
+            result.empty() ? &empty : result.data(), result.size(), 0))
+        throw Error("invalid_cloud_compression");
+    return result;
+}
+
 std::string Hex(const Bytes& bytes) {
     constexpr char digits[] = "0123456789abcdef";
     std::string result;
@@ -387,12 +414,15 @@ bool Client::Read(const std::string& name, Bytes& bytes, File* metadata) {
         throw Error("invalid_cloud_download");
     if (response.Number(11)) throw Error("unsupported_cloud_encryption");
     const auto size = response.Number(3);
-    if (size > MaxStorageBytes || response.Number(2) > MaxStorageBytes)
+    const auto wireSize = response.Number(2);
+    if (size > MaxStorageBytes || wireSize > MaxStorageBytes)
         throw Error("cloud_file_too_large");
-    if (size != response.Number(2)) throw Error("unsupported_cloud_compression");
     auto downloaded = Transfer(L"GET", response, 7, 8, 9, 10);
-    if (downloaded.size() != size || downloaded.size() != response.Number(2) ||
-        response.Data(4) != Sha1(downloaded))
+    if (downloaded.size() != wireSize)
+        throw Error("cloud_download_verification_failed");
+    if (size != wireSize)
+        downloaded = DecompressCloudFile(downloaded, static_cast<size_t>(size));
+    if (downloaded.size() != size || response.Data(4) != Sha1(downloaded))
         throw Error("cloud_download_verification_failed");
     bytes = std::move(downloaded);
     if (metadata) *metadata = {name, size, response.Number(5), response.Data(4)};
@@ -434,6 +464,64 @@ bool Client::Write(const std::string& name, const uint8_t* data, size_t length, 
         Read(name, verified);
         if (verified != bytes) throw Error("cloud_upload_verification_failed");
     }
+    return true;
+}
+
+bool Client::WriteGame(const std::string& name, const Bytes& bytes,
+                       uint64_t timestamp, uint32_t platforms, uint64_t batchId) {
+    const auto sha = Sha1(bytes);
+    auto request = AppRequest();
+    request.Number(2, bytes.size());
+    request.Number(3, bytes.size());
+    request.Data(4, sha);
+    request.Number(5, timestamp);
+    request.Text(6, name);
+    request.Number(7, platforms);
+    request.Number(10, 0); // The local save is not encrypted.
+    if (batchId) request.Number(13, batchId);
+    const Message upload(Call("Cloud.ClientBeginFileUpload#1", request.Encode()));
+    const auto commit = [&](bool succeeded) {
+        Message message;
+        message.Number(1, succeeded);
+        message.Number(2, AppId);
+        message.Data(3, sha);
+        message.Text(4, name);
+        return Message(Call("Cloud.ClientCommitFileUpload#1", message.Encode()));
+    };
+    try {
+        if (upload.Number(1)) throw Error("unsupported_cloud_encryption");
+        for (const auto& field : upload.fields) {
+            if (field.number != 2) continue;
+            if (field.wire != 2) throw Error("invalid_cloud_upload_block");
+            const Message block(field.bytes);
+            const wchar_t* method = nullptr;
+            switch (block.Number(4)) {
+            case 1: method = L"GET"; break;
+            case 2: method = L"HEAD"; break;
+            case 3: method = L"POST"; break;
+            case 4: method = L"PUT"; break;
+            case 5: method = L"DELETE"; break;
+            case 6: method = L"OPTIONS"; break;
+            case 7: method = L"PATCH"; break;
+            default: throw Error("invalid_cloud_upload_method");
+            }
+            Bytes payload;
+            if (block.Has(8)) {
+                payload = block.Data(8);
+            } else {
+                const auto offset = block.Number(6), length = block.Number(7);
+                if (offset > bytes.size() || length > bytes.size() - offset)
+                    throw Error("invalid_cloud_upload_block");
+                payload.assign(bytes.begin() + static_cast<size_t>(offset),
+                               bytes.begin() + static_cast<size_t>(offset + length));
+            }
+            Transfer(method, block, 1, 2, 3, 5, payload);
+        }
+    } catch (const Error&) {
+        commit(false);
+        throw;
+    }
+    if (commit(true).Number(1) != 1) throw Error("cloud_upload_not_committed");
     return true;
 }
 

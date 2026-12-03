@@ -118,7 +118,6 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/cloud_redirect.rc"
         src/platform/win/dllmain.cpp
         src/platform/win/cr_api.cpp
-        src/platform/win/steam760_api.cpp
         src/providers/steam760_provider.cpp
         src/providers/steam760_client.cpp
         src/platform/win/steam760_runtime.cpp
@@ -244,17 +243,16 @@ if(BUILD_TESTING)
     add_test(NAME steam760_rpc_tests COMMAND steam760_rpc_tests)
     set_tests_properties(steam760_rpc_tests PROPERTIES TIMEOUT 20)
 
+    add_executable(steam760_notification_tests
+        test/steam760_notification_tests.cpp
+        src/common/steam760_rpc.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(steam760_notification_tests PRIVATE src/common)
+    add_test(NAME steam760_notification_tests COMMAND steam760_notification_tests)
+    set_tests_properties(steam760_notification_tests PROPERTIES TIMEOUT 10)
+
     if(WIN32)
-        add_executable(steam760_api_tests
-            test/steam760_api_tests.cpp
-            src/platform/win/steam760_api.cpp
-            src/common/json.cpp
-        )
-        target_include_directories(steam760_api_tests PRIVATE src/common src/platform/win)
-        target_compile_definitions(steam760_api_tests PRIVATE CR_API_STATIC)
-        target_link_libraries(steam760_api_tests PRIVATE Ole32)
-        add_test(NAME steam760_api_tests COMMAND steam760_api_tests)
-        set_tests_properties(steam760_api_tests PROPERTIES TIMEOUT 30)
         add_executable(steam760_provider_tests
             test/steam760_provider_tests.cpp
             src/providers/steam760_provider.cpp
@@ -266,9 +264,13 @@ if(BUILD_TESTING)
             src/common/metadata_sync.cpp
             src/common/vdf.cpp
             src/common/json.cpp
+            src/common/miniz.c
+            src/common/miniz_tdef.c
+            src/common/miniz_tinfl.c
+            src/common/miniz_zip.c
         )
         target_include_directories(steam760_provider_tests PRIVATE src/common src/providers src/platform/win)
-        target_compile_definitions(steam760_provider_tests PRIVATE CR_API_STATIC CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
+        target_compile_definitions(steam760_provider_tests PRIVATE CR_API_STATIC MINIZ_NO_STDIO CR_RELEASE_VERSION="${CR_RELEASE_VERSION}")
         target_link_libraries(steam760_provider_tests PRIVATE Ole32 Crypt32 Shell32 Advapi32 winhttp bcrypt)
         add_executable(steam760_runtime_tests
             test/steam760_runtime_tests.cpp
