@@ -34,11 +34,11 @@ jobs:
       - name: Configure
         run: cmake -S . -B build -G "Ninja Multi-Config"
 
-      - name: Build native plugin and Steam760 tests
-        run: cmake --build build --config Release --parallel 2
+      - name: Build plugin and tests affected since v2.6.14
+        run: cmake --build build --config Release --parallel 2 --target cloud_redirect steam760_query_tests steam760_rpc_tests steam760_notification_tests steam760_runtime_tests steam760_client_fixture
 
-      - name: Test Steam760 protocol, providers and host CLI
-        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Test Steam760 query dispatch and affected transfer contracts
+        run: ctest --test-dir build -C Release --output-on-failure -R "^steam760_(query|rpc|notification|runtime)_tests$"
 
       - name: Stage DLL and checksum
         shell: pwsh

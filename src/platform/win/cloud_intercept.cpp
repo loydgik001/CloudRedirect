@@ -8,6 +8,7 @@
 #include "protobuf.h"
 #include "steam760_rpc.h"
 #include "steam760_notifications.h"
+#include "steam760_queries.h"
 #include "steam760_runtime.h"
 #include "parental_bypass.h"
 #include "steam_kv_injector.h"
@@ -2033,6 +2034,21 @@ static bool SEH_WriteResponseHeader(void* respHeader, int32_t eresult = 1) {
     }
 }
 
+static std::optional<int32_t> Steam760QueryResult(void* responseHeader, int* flags) {
+    if (!responseHeader) return flags ? std::optional<int32_t>(flags[3]) : std::nullopt;
+    std::vector<uint8_t> bytes;
+    if (!TrySerializeSteam760Body(responseHeader, bytes)) return std::nullopt;
+    const auto fields = PB::Parse(bytes.data(), bytes.size());
+    const auto* result = PB::FindField(fields, HDR_ERESULT);
+    return result ? std::optional<int32_t>(static_cast<int32_t>(result->varintVal))
+                  : std::nullopt;
+}
+
+static const Steam760::QueryAccess kSteam760QueryAccess{
+    &TrySerializeSteam760Body, &ParseSteam760Body, &IsNamespaceApp,
+    &Steam760QueryResult,
+};
+
 // Active 760 operations own their UM request and HTTP transfer. The original
 // game request is never sent under its game AppID or temporarily rewritten.
 static std::optional<RpcResult> ActiveSteam760(const char* method, void* body,
@@ -2211,6 +2227,15 @@ static bool __fastcall ServiceMethodDirectHook(void* thisptr, const char* method
     }
 
     if (UsesSteam760()) {
+        int queryFlags[68]{};
+        int* queryResultFlags = flags ? flags : queryFlags;
+        const auto query = Steam760::DispatchQuery(
+            methodName, requestBody, responseBody, nullptr, nullptr, queryResultFlags,
+            kSteam760QueryAccess, [&] {
+                return g_originalSlot4(thisptr, methodName, requestBody, responseBody,
+                                       queryResultFlags);
+            });
+        if (query.has_value()) return *query;
         const auto result = ActiveSteam760(methodName, requestBody);
         if (!result) return g_originalSlot4(thisptr, methodName, requestBody, responseBody, flags);
         return WriteActiveSteam760(*result, responseBody, nullptr, flags, false);
@@ -2492,6 +2517,14 @@ static bool __fastcall ServiceMethodHook(void* thisptr, const char* methodName,
             reqBody = SEH_ReadMsgField(request, bodyOff);
         else if (!ProbeWrapperBodyOff(methodName, request, &bodyOff, &reqBody, &reqBytes))
             return g_originalSlot5(thisptr, methodName, request, response, flags);
+        const auto query = Steam760::DispatchQuery(
+            methodName, reqBody, SEH_ReadMsgField(response, bodyOff),
+            SEH_ReadMsgField(request, bodyOff - 8),
+            SEH_ReadMsgField(response, bodyOff - 8), reinterpret_cast<int*>(flags),
+            kSteam760QueryAccess, [&] {
+                return g_originalSlot5(thisptr, methodName, request, response, flags);
+            });
+        if (query.has_value()) return *query;
         const auto result = ActiveSteam760(methodName, reqBody,
                                             SEH_ReadMsgField(request, bodyOff - 8));
         if (!result) return g_originalSlot5(thisptr, methodName, request, response, flags);

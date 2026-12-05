@@ -253,6 +253,15 @@ if(BUILD_TESTING)
     add_test(NAME steam760_rpc_tests COMMAND steam760_rpc_tests)
     set_tests_properties(steam760_rpc_tests PROPERTIES TIMEOUT 20)
 
+    add_executable(steam760_query_tests
+        test/steam760_query_tests.cpp
+        src/common/steam760_rpc.cpp
+        src/common/protobuf.cpp
+    )
+    target_include_directories(steam760_query_tests PRIVATE src/common)
+    add_test(NAME steam760_query_tests COMMAND steam760_query_tests)
+    set_tests_properties(steam760_query_tests PROPERTIES TIMEOUT 10)
+
     add_executable(steam760_notification_tests
         test/steam760_notification_tests.cpp
         src/common/steam760_rpc.cpp
