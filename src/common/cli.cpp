@@ -1413,11 +1413,11 @@ std::string CmdScanAll(const std::string& provider) {
     });
 }
 
-int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider) {
+int CmdMigrate(const std::string& srcProvider, const std::string& dstProvider, FILE* output) {
     // Flush each progress line immediately so the UI can parse in real-time.
-    auto emitLine = [](const std::string& json) {
-        printf("%s\n", json.c_str());
-        fflush(stdout);
+    auto emitLine = [output](const std::string& json) {
+        fprintf(output, "%s\n", json.c_str());
+        fflush(output);
     };
 
     // Resolve token paths for both providers.
@@ -1683,6 +1683,14 @@ static void PrintUsage() {
 #ifdef _WIN32
 class ScopedSteamDiagnostics {
 public:
+    FILE* OpenOutput() const {
+        const int descriptor = _dup(savedDescriptor_ == -1 ? _fileno(stdout) : savedDescriptor_);
+        if (descriptor == -1) return nullptr;
+        FILE* output = _fdopen(descriptor, "wb");
+        if (!output) _close(descriptor);
+        return output;
+    }
+
     bool Redirect() {
         std::fflush(stdout);
         savedDescriptor_ = _dup(_fileno(stdout));
@@ -1735,7 +1743,11 @@ int RunCli(int argc, char** argv) try {
     // Reserve stdout for their final JSON response and preserve diagnostics.
     ScopedSteamDiagnostics diagnostics;
     const auto diagnosticProvider = argc > 3 ? CreateCloudProvider(argv[3]) : nullptr;
-    if (diagnosticProvider && diagnosticProvider->RequiresSteamSession() && !diagnostics.Redirect()) {
+    const auto diagnosticDestination = strcmp(command, "migrate") == 0 && argc > 4
+        ? CreateCloudProvider(argv[4]) : nullptr;
+    const bool needsDiagnostics = (diagnosticProvider && diagnosticProvider->RequiresSteamSession()) ||
+        (diagnosticDestination && diagnosticDestination->RequiresSteamSession());
+    if (needsDiagnostics && !diagnostics.Redirect()) {
         printf("%s\n", JsonError("Cannot separate Steam diagnostics from the JSON response").c_str());
         return 1;
     }
@@ -1868,7 +1880,16 @@ int RunCli(int argc, char** argv) try {
             return 1;
         }
         // migrate streams its own output and returns an exit code directly.
-        return CmdMigrate(argv[3], argv[4]);
+#ifdef _WIN32
+        std::unique_ptr<FILE, decltype(&std::fclose)> output(diagnostics.OpenOutput(), &std::fclose);
+        if (!output) {
+            fprintf(stderr, "Cannot open the migration JSON output stream\n");
+            return 1;
+        }
+        return CmdMigrate(argv[3], argv[4], output.get());
+#else
+        return CmdMigrate(argv[3], argv[4], stdout);
+#endif
     }
     else {
         fprintf(stderr, "Unknown command: %s\n", command);

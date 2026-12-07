@@ -1,4 +1,4 @@
-"""Exercise legacy DLL CLI listing/deletion errors with an isolated Steam fixture."""
+"""Exercise legacy DLL CLI errors and migration output with an isolated Steam fixture."""
 from __future__ import annotations
 
 import argparse
@@ -63,6 +63,22 @@ def main() -> None:
                 assert isinstance(response.get("error"), str) and response["error"], response
             return response
 
+        def invoke_migration(source: str = "steam760", destination: str = "steam760",
+                             *, success: bool) -> list[dict]:
+            child = subprocess.run(
+                [sys.executable, __file__, str(plugin), "--child", "migrate", source, destination],
+                capture_output=True, env=environment, timeout=15,
+            )
+            text = child.stdout.decode("utf-8")
+            lines = text.splitlines()
+            assert lines, ("migration must stream JSON records on stdout", child.returncode, child.stderr)
+            records = [json.loads(line) for line in lines]
+            assert all(isinstance(record, dict) for record in records), records
+            assert (child.returncode == 0) is success, (child.returncode, records)
+            assert "Steam fixture diagnostics are not the JSON result channel" in \
+                child.stderr.decode("utf-8", errors="replace"), child.stderr
+            return records
+
         commands = (
             ("delete-remote-app", "123", "12"),
             ("list-remote-apps", "123"),
@@ -96,6 +112,30 @@ def main() -> None:
         assert apps["apps"] == [{"app_id": "12", "file_count": 1, "total_size": saved.stat().st_size}], apps
         assert invoke("list-remote-app-ids", "123", success=True)["app_ids"] == ["12"]
         assert invoke("scan-all", success=True)["apps"] == [{"account_id": "123", "app_id": "12"}]
+        local_saved = steam / "tokens_folder.json/123/12/save.sav"
+        local_saved.parent.mkdir(parents=True)
+        local_saved.write_bytes(saved.read_bytes())
+        for source in ("steam760", "folder"):
+            migration = invoke_migration(source, success=True)
+            assert {"status", "start", "complete"} <= {record.get("type") for record in migration}, migration
+            assert [record for record in migration if record.get("type") == "start"] == [
+                {"type": "start", "total": 1},
+            ], migration
+            assert [record for record in migration if record.get("type") == "complete"] == [
+                {"type": "complete", "migrated": 0, "skipped": 1, "failed": 0, "total_bytes": 0},
+            ], migration
+            assert any(record.get("type") == "skip" and record.get("file") == "123/12/save.sav"
+                       for record in migration), migration
+            assert saved.read_bytes() == local_saved.read_bytes() == b"retain on unsuccessful listing"
+        (steam / "fail_method.txt").write_text("Cloud.GetAppFileChangelist#1", encoding="utf-8")
+        try:
+            failed_migration = invoke_migration(success=False)
+            assert any(record.get("type") == "error" and record.get("message")
+                       for record in failed_migration), failed_migration
+            assert not any(record.get("type") == "complete" for record in failed_migration), failed_migration
+            assert saved.read_bytes() == b"retain on unsuccessful listing"
+        finally:
+            (steam / "fail_method.txt").unlink()
         saved.unlink()
         assert invoke("list-remote-apps", "123", success=True)["apps"] == []
         assert invoke("list-remote-app-ids", "123", success=True)["app_ids"] == []
@@ -104,7 +144,7 @@ def main() -> None:
         assert synced["inventory_complete"] is True and synced["count"] == 0 and \
             synced["synced_apps"] == [], synced
         assert not any(cache.rglob("*")), "CLI accessed the local Steam cache"
-    print("PASS: legacy Steam760 CLI listing/deletion failures remain errors; confirmed empty deletion succeeds")
+    print("PASS: legacy Steam760 CLI failures remain errors; migration keeps JSONL separate from diagnostics")
 
 
 if __name__ == "__main__":
