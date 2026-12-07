@@ -93,6 +93,19 @@ callbacks must not open another Steam pipe and wait on the same dispatcher.
 Batch completion still validates local pending/failed operations before sending;
 the blocking completion RPC continues to require the server's response.
 
+The game RPC adapter is separate from `ICloudProvider` file operations. Windows
+hooks and the host RPC entry point delegate through `CloudRpc::Backend`; the 760
+adapter owns request rewriting, native-query forwarding and batch notifications.
+Steam paths, account access and the managed-game predicate are supplied during
+initialization. The runtime does not read the hook module's global state.
+
+The loopback server exposes registered uploads and published downloads through
+opaque transfer handles and paths. Callers select upload decompression and the
+download idle lifetime explicitly. The 760 runtime publishes downloads with a
+15-minute retry window, refreshed by successful reads or publication of the same
+account/game/content key. Temporary transfers remain separate from repository
+blobs; their local requests never trigger a cloud-provider lookup.
+
 Logical provider keys map to `cr/<accountId>/<appId>/<file>` in AppID 760.
 The account statistics index is `cr/<accountId>/0/stats.json`; normal game files
 stay under `st/<gameAppId>/`. Each index entry records `achievement_sync_mode`:

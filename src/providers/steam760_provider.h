@@ -29,6 +29,8 @@ public:
     bool Download(const std::string& path, std::vector<uint8_t>& outData) override;
     bool Remove(const std::string& path) override;
     ExistsStatus CheckExists(const std::string& path) override;
+    // List and inherited ListSubfolders throw on failure; ListChecked retains
+    // the boolean contract used by synchronization and generic file operations.
     std::vector<FileInfo> List(const std::string& prefix) override;
     bool ListChecked(const std::string& prefix, std::vector<FileInfo>& outFiles,
                      bool* outComplete = nullptr) override;

@@ -197,7 +197,16 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     complete = true;
     Check(!gameFiles.ListChecked("", files, &complete) && !complete && files.empty() && gameFiles.StorageIdentity().empty(),
           "server listing failure never reports a complete empty result");
+    bool listFailed = false, foldersFailed = false;
+    try { gameFiles.List("123/12/"); }
+    catch (const std::runtime_error& error) { listFailed = std::string(error.what()) == "cloud_request_eresult_2"; }
+    try { gameFiles.ListSubfolders("123/"); }
+    catch (const std::runtime_error& error) { foldersFailed = std::string(error.what()) == "cloud_request_eresult_2"; }
+    Check(listFailed && foldersFailed,
+          "legacy file and folder listing propagate server failure instead of successful emptiness");
     fs::remove(control / L"fail_method.txt");
+    Check(gameFiles.List("123/999/").empty() && gameFiles.ListSubfolders("123/999/").empty(),
+          "confirmed empty file and folder listings remain successful");
     Check(gameFiles.Remove(gamePath) && gameFiles.Remove(gamePath) &&
           gameFiles.CheckExists(gamePath) == ICloudProvider::ExistsStatus::Missing &&
           fs::exists(remote / L"st/123/keep.sav") && fs::exists(remote / L"screenshots/keep.png") &&

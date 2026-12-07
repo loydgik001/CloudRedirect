@@ -12,7 +12,7 @@ namespace Steam760 {
 struct NotificationAccess {
     bool (*serialize)(void*, std::vector<uint8_t>&);
     bool (*parse)(void*, const std::vector<uint8_t>&);
-    bool (*managed)(uint32_t);
+    std::function<bool(uint32_t)> managed;
     std::function<int32_t(uint32_t, const std::vector<uint8_t>&)> validateCompletion;
     std::function<void(uint32_t, const std::vector<uint8_t>&)> finishCompletion;
 };

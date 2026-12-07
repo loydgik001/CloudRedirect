@@ -6,10 +6,7 @@
 #include "cloud_stats_sync.h"
 #include "app_state.h"
 #include "protobuf.h"
-#include "steam760_rpc.h"
-#include "steam760_notifications.h"
-#include "steam760_queries.h"
-#include "steam760_runtime.h"
+#include "cloud_rpc_backend.h"
 #include "parental_bypass.h"
 #include "steam_kv_injector.h"
 #include "sc_resolver.h"
@@ -371,7 +368,8 @@ static uint8_t* g_recvPktTrampoline = nullptr;      // executable trampoline pag
 static std::atomic<void*> g_cmInterface{nullptr};  // real CCMInterface* (found via CSteamEngine)
 static std::atomic<bool> g_shuttingDown{false};
 static std::atomic<bool> g_cloudSaveOnly{false};    // third-party mode (no SteamTools DLL)
-static std::atomic<bool> g_steam760{false};
+static std::unique_ptr<CloudRpc::Backend> g_cloudRpcBackendOwner;
+static std::atomic<CloudRpc::Backend*> g_cloudRpcBackend{nullptr};
 static std::atomic<bool> g_cmInterfaceFound{false}; // whether we've found the real CCMInterface
 static std::thread g_luaSyncThread;                  // deferred lua sync (waits for accountId)
 static std::thread g_startupMetadataThread;          // deferred startup playtime/stats restore
@@ -516,14 +514,14 @@ static std::mutex g_namespaceAppsMutex;
 
 bool IsNamespaceApp(uint32_t appId) {
     // A redirected wrapper can enter the direct hook while it is yielding.
-    if (appId == Steam760::kAppId && g_steam760.load(std::memory_order_relaxed))
+    if (auto* backend = GetCloudRpcBackend(); backend && backend->IsReservedApp(appId))
         return false;
     std::lock_guard<std::mutex> lock(g_namespaceAppsMutex);
     return g_namespaceApps.count(appId) > 0;
 }
 
-bool UsesSteam760() {
-    return g_steam760.load(std::memory_order_relaxed);
+CloudRpc::Backend* GetCloudRpcBackend() {
+    return g_cloudRpcBackend.load(std::memory_order_acquire);
 }
 
 static bool HasNamespaceApps() {
@@ -1986,8 +1984,8 @@ static bool ParseBytesToBody(void* bodyObj, const uint8_t* data, size_t size) {
 }
 
 // Unlike the legacy serializer, distinguish an empty protobuf from a failure.
-// A failed read must never leave an unfiltered 760 inventory looking successful.
-static bool TrySerializeSteam760Body(void* bodyObj, std::vector<uint8_t>& bytes) {
+// A failed read must remain distinct from an empty protobuf message.
+static bool TrySerializeNativeBody(void* bodyObj, std::vector<uint8_t>& bytes) {
     uint64_t size = 0;
     if (!g_serializeToArray || !SEH_TryByteSize(bodyObj, &size) || size > 16 * 1024 * 1024)
         return false;
@@ -2000,23 +1998,10 @@ static bool TrySerializeSteam760Body(void* bodyObj, std::vector<uint8_t>& bytes)
 }
 
 // A namespace-filtered response may be an empty (but valid) protobuf message.
-static bool ParseSteam760Body(void* bodyObj, const std::vector<uint8_t>& bytes) {
+static bool ParseNativeBody(void* bodyObj, const std::vector<uint8_t>& bytes) {
     static const uint8_t empty = 0;
     return SEH_ParseFromArray(bodyObj, bytes.empty() ? &empty : bytes.data(),
                              static_cast<int>(bytes.size())) != 0;
-}
-
-static Steam760::NotificationAccess Steam760NotificationAccess() {
-    const auto account = GetAccountId();
-    return {TrySerializeSteam760Body, ParseSteam760Body, IsNamespaceApp,
-        [account](uint32_t app, const std::vector<uint8_t>& bytes) {
-            return Steam760Runtime::ValidateCompletion(app, account,
-                PB::Parse(bytes.data(), bytes.size()));
-        },
-        [account](uint32_t app, const std::vector<uint8_t>& bytes) {
-            Steam760Runtime::FinishCompletion(app, account,
-                PB::Parse(bytes.data(), bytes.size()));
-        }};
 }
 
 // SEH-safe header field writing
@@ -2034,46 +2019,19 @@ static bool SEH_WriteResponseHeader(void* respHeader, int32_t eresult = 1) {
     }
 }
 
-static std::optional<int32_t> Steam760QueryResult(void* responseHeader, int* flags) {
+static std::optional<int32_t> NativeQueryResult(void* responseHeader, int* flags) {
     if (!responseHeader) return flags ? std::optional<int32_t>(flags[3]) : std::nullopt;
     std::vector<uint8_t> bytes;
-    if (!TrySerializeSteam760Body(responseHeader, bytes)) return std::nullopt;
+    if (!TrySerializeNativeBody(responseHeader, bytes)) return std::nullopt;
     const auto fields = PB::Parse(bytes.data(), bytes.size());
     const auto* result = PB::FindField(fields, HDR_ERESULT);
     return result ? std::optional<int32_t>(static_cast<int32_t>(result->varintVal))
                   : std::nullopt;
 }
 
-static const Steam760::QueryAccess kSteam760QueryAccess{
-    &TrySerializeSteam760Body, &ParseSteam760Body, &IsNamespaceApp,
-    &Steam760QueryResult,
-};
-
-// Active 760 operations own their UM request and HTTP transfer. The original
-// game request is never sent under its game AppID or temporarily rewritten.
-static std::optional<RpcResult> ActiveSteam760(const char* method, void* body,
-                                              void* header = nullptr) {
-    std::vector<uint8_t> bytes;
-    if (!body || !TrySerializeSteam760Body(body, bytes)) return std::nullopt;
-    const auto request = Steam760::RewriteRequest(method, bytes);
-    if (!request.originalAppId || request.originalAppId == Steam760::kAppId ||
-        !IsNamespaceApp(request.originalAppId)) return std::nullopt;
-    uint32_t account = GetAccountId();
-    if (header) {
-        std::vector<uint8_t> headerBytes;
-        if (!TrySerializeSteam760Body(header, headerBytes))
-            return RpcResult(PB::Writer(), kEResultFail);
-        const auto fields = PB::Parse(headerBytes.data(), headerBytes.size());
-        if (const auto* sid = PB::FindField(fields, HDR_STEAMID))
-            account = static_cast<uint32_t>(sid->varintVal);
-    }
-    return Steam760Runtime::Handle(method, request.originalAppId, account,
-                                   PB::Parse(bytes.data(), bytes.size()));
-}
-
-static bool WriteActiveSteam760(const RpcResult& result, void* body, void* header,
+static bool WriteNativeResponse(const RpcResult& result, void* body, void* header,
                                 int* flags, bool wrapper) {
-    if (!body || !ParseSteam760Body(body, result.body.Data())) return false;
+    if (!body || !ParseNativeBody(body, result.body.Data())) return false;
     if (header && !SEH_WriteResponseHeader(header, result.eresult)) return false;
     if (flags) {
         flags[2] = wrapper ? 0 : 1;
@@ -2082,6 +2040,10 @@ static bool WriteActiveSteam760(const RpcResult& result, void* body, void* heade
     }
     return true;
 }
+
+static const CloudRpc::NativeAccess kNativeRpcAccess{
+    TrySerializeNativeBody, ParseNativeBody, NativeQueryResult, WriteNativeResponse,
+};
 
 // CProtoBufMsg 内 header/body 指针的位置随 Steam 版本漂移：1791918634 上 body 在 +0x38
 // （更早的版本在 +0x30），这里不再写死偏移——首次处理 Cloud RPC 时按候选偏移试读并序列化，
@@ -2119,8 +2081,9 @@ static bool ProbeWrapperBodyOff(const char* methodName, void* request,
         auto bytes = SerializeBodyToBytes(candidate);
         if (bytes.empty()) continue;
         auto fields = PB::Parse(bytes.data(), bytes.size());
-        uint32_t appId = UsesSteam760()
-            ? Steam760::RewriteRequest(methodName, bytes).originalAppId
+        auto* backend = GetCloudRpcBackend();
+        uint32_t appId = backend
+            ? backend->ExtractAppId(methodName, bytes)
             : CloudRpcUtils::ExtractAppId(methodName, fields);
         if (appId == 0) continue;
         g_cpbBodyOff.store(off, std::memory_order_relaxed);
@@ -2226,19 +2189,12 @@ static bool __fastcall ServiceMethodDirectHook(void* thisptr, const char* method
         return g_originalSlot4(thisptr, methodName, requestBody, responseBody, flags);
     }
 
-    if (UsesSteam760()) {
-        int queryFlags[68]{};
-        int* queryResultFlags = flags ? flags : queryFlags;
-        const auto query = Steam760::DispatchQuery(
-            methodName, requestBody, responseBody, nullptr, nullptr, queryResultFlags,
-            kSteam760QueryAccess, [&] {
-                return g_originalSlot4(thisptr, methodName, requestBody, responseBody,
-                                       queryResultFlags);
+    if (auto* backend = GetCloudRpcBackend()) {
+        return backend->Request(
+            {methodName, requestBody, responseBody, nullptr, nullptr, flags, false},
+            kNativeRpcAccess, [&](int* resultFlags) {
+                return g_originalSlot4(thisptr, methodName, requestBody, responseBody, resultFlags);
             });
-        if (query.has_value()) return *query;
-        const auto result = ActiveSteam760(methodName, requestBody);
-        if (!result) return g_originalSlot4(thisptr, methodName, requestBody, responseBody, flags);
-        return WriteActiveSteam760(*result, responseBody, nullptr, flags, false);
     }
 
     // Only intercept the RPCs known to use slot 4 directly (zero-alloc check via strcmp)
@@ -2510,26 +2466,20 @@ static bool __fastcall ServiceMethodHook(void* thisptr, const char* methodName,
         return g_originalSlot5(thisptr, methodName, request, response, flags);
     }
 
-    if (UsesSteam760()) {
+    if (auto* backend = GetCloudRpcBackend()) {
         void* reqBody = nullptr;
         std::vector<uint8_t> reqBytes;
         if (g_cpbBodyOff.load(std::memory_order_relaxed) != 0)
             reqBody = SEH_ReadMsgField(request, bodyOff);
         else if (!ProbeWrapperBodyOff(methodName, request, &bodyOff, &reqBody, &reqBytes))
             return g_originalSlot5(thisptr, methodName, request, response, flags);
-        const auto query = Steam760::DispatchQuery(
-            methodName, reqBody, SEH_ReadMsgField(response, bodyOff),
-            SEH_ReadMsgField(request, bodyOff - 8),
-            SEH_ReadMsgField(response, bodyOff - 8), reinterpret_cast<int*>(flags),
-            kSteam760QueryAccess, [&] {
+        return backend->Request(
+            {methodName, reqBody, SEH_ReadMsgField(response, bodyOff),
+             SEH_ReadMsgField(request, bodyOff - 8),
+             SEH_ReadMsgField(response, bodyOff - 8), reinterpret_cast<int*>(flags), true},
+            kNativeRpcAccess, [&](int*) {
                 return g_originalSlot5(thisptr, methodName, request, response, flags);
             });
-        if (query.has_value()) return *query;
-        const auto result = ActiveSteam760(methodName, reqBody,
-                                            SEH_ReadMsgField(request, bodyOff - 8));
-        if (!result) return g_originalSlot5(thisptr, methodName, request, response, flags);
-        return WriteActiveSteam760(*result, SEH_ReadMsgField(response, bodyOff),
-            SEH_ReadMsgField(response, bodyOff - 8), reinterpret_cast<int*>(flags), true);
     }
 
     // Check if it's a Cloud RPC we handle (zero-alloc check via strcmp)
@@ -2824,7 +2774,7 @@ static bool __fastcall NotificationWrapperHook(void* thisptr, const char* method
         return g_originalSlot8(thisptr, methodName, request);
     }
 
-    if (UsesSteam760()) {
+    if (auto* backend = GetCloudRpcBackend()) {
         uint32_t off = bodyOff;
         void* body = nullptr;
         std::vector<uint8_t> bytes;
@@ -2833,14 +2783,9 @@ static bool __fastcall NotificationWrapperHook(void* thisptr, const char* method
         else if (!ProbeWrapperBodyOff(methodName, request, &off, &body, &bytes))
             return g_originalSlot8(thisptr, methodName, request);
         void* header = SEH_ReadMsgField(request, off - 8);
-        return Steam760::DispatchNotification(methodName, body, header, nullptr,
-            Steam760NotificationAccess(),
-            [&] { return g_originalSlot8(thisptr, methodName, request); },
-            [&]() -> std::optional<int32_t> {
-                const auto result = ActiveSteam760(methodName, body, header);
-                if (!result) return std::nullopt;
-                return result->eresult;
-            });
+        return backend->Notification(
+            {methodName, body, nullptr, header}, kNativeRpcAccess,
+            [&] { return g_originalSlot8(thisptr, methodName, request); });
     }
 
     if (!request) {
@@ -2942,15 +2887,10 @@ static bool __fastcall NotificationDirectHook(void* thisptr, const char* methodN
         return g_originalSlot7(thisptr, methodName, bodyObj, flags);
     }
 
-    if (UsesSteam760()) {
-        return Steam760::DispatchNotification(methodName, bodyObj, nullptr, flags,
-            Steam760NotificationAccess(),
-            [&] { return g_originalSlot7(thisptr, methodName, bodyObj, flags); },
-            [&]() -> std::optional<int32_t> {
-                const auto result = ActiveSteam760(methodName, bodyObj);
-                if (!result) return std::nullopt;
-                return result->eresult;
-            });
+    if (auto* backend = GetCloudRpcBackend()) {
+        return backend->Notification(
+            {methodName, bodyObj, nullptr, nullptr, nullptr, flags}, kNativeRpcAccess,
+            [&] { return g_originalSlot7(thisptr, methodName, bodyObj, flags); });
     }
 
     uint32_t realAppId = CheckNotificationNamespaceApp(methodName, bodyObj);
@@ -5083,27 +5023,29 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         std::string providerName = cfg["provider"].str();
         std::string providerKey = providerName;
         for (auto& c : providerKey) c = (char)tolower((unsigned char)c);
-        g_steam760.store(providerKey == "steam760", std::memory_order_relaxed);
+        g_cloudRpcBackendOwner = CloudRpc::CreateBackend(providerKey, {
+            g_steamPath, GetAccountId,
+            [](uint32_t accountId) {
+                SetAccountId(accountId);
+                HttpServer::SetAccountId(accountId);
+            }, IsNamespaceApp, blobRoot,
+        });
+        g_cloudRpcBackend.store(g_cloudRpcBackendOwner.get(), std::memory_order_release);
+        if (!providerKey.empty() && providerKey != "local")
+            provider = CreateCloudProvider(providerName);
         std::string tokenPath = cfg["token_path"].str();
         // 宿主可能只写 provider + token_paths（或依赖约定文件名），
         // 这里按 CLI 相同的规则回退解析，避免因 token_path 缺失退回纯本地模式。
-        if (tokenPath.empty() && providerKey != "folder" && providerKey != "local" && !UsesSteam760()) {
+        if (tokenPath.empty() && providerKey != "folder" && providerKey != "local" &&
+            !(provider && provider->RequiresSteamSession())) {
             size_t sep = configPath.find_last_of("\\/");
             std::string cfgDir = (sep == std::string::npos) ? "" : configPath.substr(0, sep + 1);
             tokenPath = ResolveProviderTokenPath(cfgDir, configStr, providerKey);
         }
 
-        if (UsesSteam760()) {
-            provider = CreateCloudProvider("steam760");
-            if (!provider->Init(configPath)) {
-                LOG("[Steam760] Metadata provider unavailable: configure steam_path");
-                provider.reset();
-            }
-            LOG("[Steam760] Core active Steam Cloud transfers enabled; shared AppID 760 quota, st/<appId>/ namespace");
-        } else if (!providerKey.empty() && providerKey != "local") {
-            provider = CreateCloudProvider(providerName);
+        if (!providerKey.empty() && providerKey != "local") {
             if (provider) {
-                std::string initPath = tokenPath;
+                std::string initPath = provider->RequiresSteamSession() ? configPath : tokenPath;
                 std::string syncPath = cfg["sync_path"].str();
                 if (providerKey == "folder" && !syncPath.empty()) {
                     initPath = syncPath;
@@ -6921,10 +6863,9 @@ bool OnSendPkt(void* thisptr, const uint8_t* data, uint32_t size) {
     auto methodSv = PB::GetString(pkt.header, HDR_TARGET_JOB_NAME);
     if (methodSv.empty()) return false;
 
-    // Steam760 game transfers are owned by the active runtime. Its native 760 RPCs
-    // pass through here. Never synthesize a
-    // local provider response if an RPC escaped those hooks.
-    if (UsesSteam760() && methodSv.starts_with("Cloud.")) return false;
+    // An overriding RPC backend owns its Cloud requests and transport.
+    // Leave packets that escaped the native hooks on that transport.
+    if (GetCloudRpcBackend() && methodSv.starts_with("Cloud.")) return false;
 
     // Fast early-out: only care about Cloud.* methods (zero-alloc via string_view)
     bool isCloudMethod = (methodSv.size() >= 6 && methodSv.substr(0, 6) == "Cloud.");
@@ -7434,7 +7375,7 @@ static void ShutdownImpl() {
     // Upload current lua state before cloud provider shuts down
     if (g_syncLuas) UploadLuaOnShutdown();
 
-    Steam760Runtime::Shutdown();
+    if (auto* backend = GetCloudRpcBackend()) backend->Shutdown();
     ShutdownRpcHandlers();
 
     // Wait for all pending cloud uploads (including lua) to finish

@@ -5,17 +5,19 @@
 #include <winhttp.h>
 
 #include "steam760_runtime.h"
-#include "cloud_intercept.h"
 #include "cloud_storage.h"
 #include "http_server.h"
 #include "steam760_client.h"
 #include "steam760_notifications.h"
 
 #include <cstdio>
+#include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -23,9 +25,11 @@
 namespace fs = std::filesystem;
 namespace {
 std::string steamPath;
-uint32_t account = 123;
-int checks = 0;
+std::atomic<uint32_t> account{123};
+std::atomic<int> checks{0};
 constexpr uint64_t SaveTimestamp = 1698765432;
+
+bool IsManagedApp(uint32_t appId) { return appId == 12; }
 
 void Check(bool value, const char* description) {
     ++checks;
@@ -78,10 +82,15 @@ std::vector<uint8_t> Read(const fs::path& path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
-CloudIntercept::RpcResult Call(const char* method, const PB::Writer& request) {
+std::optional<CloudIntercept::RpcResult> Dispatch(const char* method, const PB::Writer& request) {
     const auto& bytes = request.Data();
-    auto result = Steam760Runtime::Handle(method, 12, 123, PB::Parse(bytes.data(), bytes.size()));
-    Check(result.has_value(), "game RPC is actively handled");
+    return Steam760Runtime::Handle(method, 12, 123, PB::Parse(bytes.data(), bytes.size()));
+}
+
+CloudIntercept::RpcResult Call(const char* method, const PB::Writer& request) {
+    auto result = Dispatch(method, request);
+    const auto description = std::string("game RPC is actively handled: ") + method;
+    Check(result.has_value(), description.c_str());
     return std::move(*result);
 }
 
@@ -93,7 +102,8 @@ uint64_t Number(const PB::Writer& body, uint32_t number) {
 }
 
 std::vector<uint8_t> Http(const wchar_t* method, const std::string& host,
-                          const std::string& path, const std::vector<uint8_t>& body = {}) {
+                          const std::string& path, const std::vector<uint8_t>& body = {},
+                          const wchar_t* headers = WINHTTP_NO_ADDITIONAL_HEADERS) {
     const auto separator = host.find(':');
     const auto hostname = Wide(host.substr(0, separator));
     const auto port = static_cast<INTERNET_PORT>(std::stoi(host.substr(separator + 1)));
@@ -105,7 +115,7 @@ std::vector<uint8_t> Http(const wchar_t* method, const std::string& host,
                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, 0);
     Check(session && connection && request, "game opens local HTTP transfer");
     WinHttpSetTimeouts(request, 3000, 3000, 5000, 5000);
-    Check(WinHttpSendRequest(request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+    Check(WinHttpSendRequest(request, headers, headers ? static_cast<DWORD>(-1) : 0,
         body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<uint8_t*>(body.data()),
         static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) &&
         WinHttpReceiveResponse(request, nullptr), "game completes local HTTP transfer");
@@ -139,8 +149,8 @@ uint64_t BeginBatch(const std::string& name) {
     return id;
 }
 
-CloudIntercept::RpcResult Upload(const std::string& name, const std::vector<uint8_t>& bytes,
-                                  uint64_t batchId, bool corrupt = false) {
+PB::Writer BeginUploadRequest(const std::string& name, const std::vector<uint8_t>& bytes,
+                              uint64_t batchId) {
     const auto sha = Sha1(bytes);
     PB::Writer begin;
     begin.WriteVarint(1, 12);
@@ -151,6 +161,13 @@ CloudIntercept::RpcResult Upload(const std::string& name, const std::vector<uint
     begin.WriteVarint(7, 1); // The game's Windows platform mask.
     begin.WriteString(6, name);
     begin.WriteVarint(13, batchId);
+    return begin;
+}
+
+PB::Writer StageUpload(const std::string& name, const std::vector<uint8_t>& bytes,
+                       uint64_t batchId, bool corrupt = false) {
+    const auto sha = Sha1(bytes);
+    const auto begin = BeginUploadRequest(name, bytes, batchId);
     const auto result = Call(CloudIntercept::RPC_BEGIN_UPLOAD, begin);
     Check(result.eresult == 1, "game upload begins");
     const auto& data = result.body.Data();
@@ -169,7 +186,12 @@ CloudIntercept::RpcResult Upload(const std::string& name, const std::vector<uint
     commit.WriteVarint(2, 12);
     commit.WriteBytes(3, sha.data(), sha.size());
     commit.WriteString(4, name);
-    return Call(CloudIntercept::RPC_COMMIT_UPLOAD, commit);
+    return commit;
+}
+
+CloudIntercept::RpcResult Upload(const std::string& name, const std::vector<uint8_t>& bytes,
+                                  uint64_t batchId, bool corrupt = false) {
+    return Call(CloudIntercept::RPC_COMMIT_UPLOAD, StageUpload(name, bytes, batchId, corrupt));
 }
 
 CloudIntercept::RpcResult Complete(uint64_t batchId, const char* method = CloudIntercept::RPC_COMPLETE_BATCH,
@@ -199,7 +221,7 @@ bool NotifyComplete(uint64_t batchId, bool accept = true, uint32_t result = 1) {
                 *static_cast<std::vector<uint8_t>*>(object) = data;
                 return true;
             },
-            CloudIntercept::IsNamespaceApp,
+            IsManagedApp,
             [](uint32_t app, const std::vector<uint8_t>& data) {
                 return Steam760Runtime::ValidateCompletion(app, 123, PB::Parse(data.data(), data.size()));
             },
@@ -214,14 +236,98 @@ bool NotifyComplete(uint64_t batchId, bool accept = true, uint32_t result = 1) {
     Check(bytes == request.Data(), "completion notification restores its request");
     return sent;
 }
-} // namespace
 
-namespace CloudIntercept {
-const std::string& GetSteamPath() { return steamPath; }
-uint32_t GetAccountId() { return account; }
-void SetAccountId(uint32_t value) { account = value; }
-bool IsNamespaceApp(uint32_t appId) { return appId == 12; }
-} // namespace CloudIntercept
+void SharedClientUploadAndSaveUseTheirOwnRoutes() {
+    const std::string name = "shared-client.sav";
+    const std::vector<uint8_t> payload{2, 3, 5};
+    const auto batch = BeginBatch(name);
+    const auto commit = StageUpload(name, payload, batch);
+
+    PB::Writer shared;
+    const auto sha = Sha1(payload);
+    shared.WriteVarint(1, 12);
+    shared.WriteVarint(2, payload.size());
+    shared.WriteVarint(3, payload.size());
+    shared.WriteBytes(4, sha.data(), sha.size());
+    shared.WriteString(6, name);
+    shared.WriteVarint(11, 1);
+    Check(!Dispatch(CloudIntercept::RPC_BEGIN_UPLOAD, shared),
+          "shared client upload begins on the native Steam transport");
+    Check(!Dispatch(CloudIntercept::RPC_COMMIT_UPLOAD, commit),
+          "shared client upload keeps native routing even with a matching staged save");
+
+    Check(Complete(batch, CloudIntercept::RPC_COMPLETE_BATCH, 2).eresult == 1,
+          "the outstanding save batch can be cancelled");
+    const auto newBatch = BeginBatch(name);
+    const auto saved = Upload(name, payload, newBatch);
+    Check(saved.eresult == 1 && Number(saved.body, 1) == 1 && Complete(newBatch).eresult == 1,
+          "a fresh save begin reclaims its own commit after the shared upload");
+}
+
+void PublicHttpUploadAndSaveUseTheirOwnRoutes() {
+    const std::string name = "public-http.sav";
+    const std::vector<uint8_t> payload{'a', 'b', 'c'};
+    const std::string sha = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    PB::Writer begin, commit;
+    begin.WriteVarint(1, 12);
+    begin.WriteVarint(2, payload.size());
+    begin.WriteString(3, name);
+    begin.WriteString(4, sha);
+    begin.WriteString(6, "all");
+    commit.WriteVarint(1, 1);
+    commit.WriteVarint(2, 12);
+    commit.WriteString(3, sha);
+    commit.WriteString(4, name);
+    auto publicBegin = begin;
+    publicBegin.WriteVarint(5, 1);
+    Check(!Dispatch("Cloud.BeginHTTPUpload#1", publicBegin) &&
+          !Dispatch("Cloud.CommitHTTPUpload#1", commit),
+          "public HTTP begin and commit both retain native Steam routing");
+
+    const auto upload = Call("Cloud.BeginHTTPUpload#1", begin);
+    Check(upload.eresult == 1, "private HTTP upload gets a storage slot");
+    const auto& body = upload.body.Data();
+    const auto info = PB::Parse(body.data(), body.size());
+    Http(L"PUT", std::string(PB::GetString(info, 3)), std::string(PB::GetString(info, 4)),
+         payload, L"X-Cloud760-Token: fixture-upload\r\n");
+    const auto saved = Call("Cloud.CommitHTTPUpload#1", commit);
+    Check(saved.eresult == 1 && Number(saved.body, 1) == 1 &&
+          Read(Environment(L"FL_CLOUD760_STORAGE_ROOT") / L"st/12/public-http.sav") == payload,
+          "private HTTP upload commits in the game namespace after a public upload");
+}
+
+void CancelDuringCommitKeepsNewUpload() {
+    const std::string name = "cancel-race.sav";
+    const std::vector<uint8_t> oldBytes{1, 2, 3}, newBytes{4, 5, 6, 7};
+    const auto oldBatch = BeginBatch(name);
+    const auto oldCommit = StageUpload(name, oldBytes, oldBatch);
+    Control("hold_commit_response.txt", "1");
+    auto pending = std::async(std::launch::async, [&] {
+        return Call(CloudIntercept::RPC_COMMIT_UPLOAD, oldCommit);
+    });
+    struct ReleaseResponse {
+        ~ReleaseResponse() {
+            Control("hold_commit_response.txt", "");
+            Control("commit_response_waiting.txt", "");
+        }
+    } release;
+    const auto waiting = Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"commit_response_waiting.txt";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!fs::exists(waiting) && std::chrono::steady_clock::now() < deadline) Sleep(1);
+    Check(fs::exists(waiting), "old upload is waiting for its network commit response");
+    Check(NotifyComplete(oldBatch, true, 2), "old upload batch is cancelled while commit waits");
+    const auto nextBatch = BeginBatch(name);
+    const auto nextCommit = StageUpload(name, newBytes, nextBatch);
+    Control("hold_commit_response.txt", "");
+    Check(pending.get().eresult == 1, "old commit response completes after its batch was cancelled");
+    const auto result = Call(CloudIntercept::RPC_COMMIT_UPLOAD, nextCommit);
+    Check(result.eresult == 1 && Number(result.body, 1) == 1,
+          "old commit cleanup must not erase a new upload with the same filename");
+    Check(Complete(nextBatch).eresult == 1, "new upload batch completes after old commit cleanup");
+    Check(Read(Environment(L"FL_CLOUD760_STORAGE_ROOT") / L"st/12/cancel-race.sav") == newBytes,
+          "new upload publishes its own payload after the cancelled commit returns");
+}
+} // namespace
 
 namespace CloudStorage {
 std::vector<uint8_t> RetrieveBlob(uint32_t, uint32_t, const std::string&, bool*, const std::string&) {
@@ -248,7 +354,53 @@ int wmain(int argc, wchar_t** argv) {
     fs::create_directories(local);
     auto localRoot = Utf8(local.wstring()) + "\\";
     if (!HttpServer::Start(localRoot, 123)) return 3;
+    const auto oldCache = local / L"123/12/__steam760";
+    fs::create_directories(oldCache);
+    const auto oldDownload = oldCache / ("download-" + std::string(40, 'a'));
+    const std::vector<fs::path> preservedFiles{
+        oldCache / L"upload-123",
+        oldCache / L"download-not-a-sha",
+        local / L"123/12/slot.sav",
+    };
+    std::ofstream(oldDownload, std::ios::binary) << "old download";
+    for (const auto& path : preservedFiles) std::ofstream(path, std::ios::binary) << "preserve";
+    std::atomic<int> observations{0};
+    Steam760Runtime::Configure({
+        steamPath,
+        [] { return account.load(); },
+        [&observations](uint32_t value) {
+            account.store(value);
+            ++observations;
+            HttpServer::SetAccountId(value);
+        },
+        IsManagedApp,
+        localRoot,
+    });
     try {
+        Check(!fs::exists(oldDownload), "provider configuration reclaims its previous download cache");
+        for (const auto& path : preservedFiles)
+            Check(fs::exists(path), "provider cache cleanup preserves uploads and game saves");
+        account.store(0);
+        PB::Writer quota;
+        quota.WriteVarint(1, 12);
+        const auto& quotaBytes = quota.Data();
+        auto observed = Steam760Runtime::Handle(CloudIntercept::RPC_QUOTA_USAGE, 12, 0,
+            PB::Parse(quotaBytes.data(), quotaBytes.size()));
+        Check(observed && observed->eresult == 1, "configured context resolves an unknown account");
+        Check(account.load() == 123 && observations.load() == 1,
+              "runtime reports the observed Steam account through its configured context");
+        const auto unavailableBatch = BeginBatch("unavailable-http.sav");
+        HttpServer::Stop();
+        auto unavailable = Call(CloudIntercept::RPC_BEGIN_UPLOAD,
+            BeginUploadRequest("unavailable-http.sav", {7, 8, 9}, unavailableBatch));
+        Check(unavailable.eresult != 1, "an unavailable local HTTP transfer rejects upload registration");
+        Check(HttpServer::Start(localRoot, 123), "local HTTP transfer service restarts");
+        Check(Upload("unavailable-http.sav", {7, 8, 9}, unavailableBatch).eresult == 1 &&
+              Complete(unavailableBatch).eresult == 1,
+              "failed transfer registration leaves the same upload available for retry");
+        CancelDuringCommitKeepsNewUpload();
+        SharedClientUploadAndSaveUseTheirOwnRoutes();
+        PublicHttpUploadAndSaveUseTheirOwnRoutes();
         const auto remote = Environment(L"FL_CLOUD760_STORAGE_ROOT");
         const std::string name = "存档 空格/slot.sav";
         const auto destination = remote / L"st/12/存档 空格/slot.sav";
@@ -294,6 +446,23 @@ int wmain(int argc, wchar_t** argv) {
         Check(Http(L"GET", std::string(PB::GetString(downloadFields, 7)),
                     std::string(PB::GetString(downloadFields, 8))) == bytes,
               "game receives downloaded bytes through local server");
+
+        const auto emptyBatch = BeginBatch("empty.sav");
+        result = Upload("empty.sav", {}, emptyBatch);
+        Check(result.eresult == 1 && Number(result.body, 1) == 1 && Complete(emptyBatch).eresult == 1,
+              "a completed empty upload remains distinct from a missing transfer");
+        Check(fs::exists(remote / L"st/12/empty.sav") && fs::file_size(remote / L"st/12/empty.sav") == 0,
+              "an empty upload publishes an empty remote save");
+        PB::Writer emptyDownload;
+        emptyDownload.WriteVarint(1, 12);
+        emptyDownload.WriteString(2, "empty.sav");
+        result = Call(CloudIntercept::RPC_FILE_DOWNLOAD, emptyDownload);
+        Check(result.eresult == 1, "an empty remote save can be downloaded");
+        const auto& emptyBody = result.body.Data();
+        const auto emptyFields = PB::Parse(emptyBody.data(), emptyBody.size());
+        Check(Http(L"GET", std::string(PB::GetString(emptyFields, 7)),
+                    std::string(PB::GetString(emptyFields, 8))).empty(),
+              "the published download returns a successful empty payload");
 
         Control("upload_blocks.txt", "multiple");
         const auto multiBatch = BeginBatch(name);
@@ -369,7 +538,7 @@ int wmain(int argc, wchar_t** argv) {
         Steam760Runtime::Shutdown();
         HttpServer::Stop();
         FreeLibrary(fixture);
-        std::printf("Steam760 active runtime passed (%d checks).\n", checks);
+        std::printf("Steam760 active runtime passed (%d checks).\n", checks.load());
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());

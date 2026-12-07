@@ -32,13 +32,13 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Configure
-        run: cmake -S . -B build -G "Ninja Multi-Config"
+        run: cmake -S . -B build -G "Ninja Multi-Config" -DBUILD_TESTING=ON
 
-      - name: Build plugin and tests affected since v2.6.14
-        run: cmake --build build --config Release --parallel 2 --target cloud_redirect steam760_query_tests steam760_rpc_tests steam760_notification_tests steam760_runtime_tests steam760_client_fixture
+      - name: Build plugin and tests
+        run: cmake --build build --config Release --parallel 2
 
-      - name: Test Steam760 query dispatch and affected transfer contracts
-        run: ctest --test-dir build -C Release --output-on-failure -R "^steam760_(query|rpc|notification|runtime)_tests$"
+      - name: Test plugin contracts
+        run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Stage DLL and checksum
         shell: pwsh

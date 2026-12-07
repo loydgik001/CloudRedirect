@@ -117,6 +117,7 @@ struct Method {
     uint32_t appField;
     uint32_t filenameField;
     bool batch = false;
+    uint32_t sharingField = 0;
 };
 
 // Field identities follow steammessages_cloud.steamclient.proto. The legacy
@@ -124,11 +125,10 @@ struct Method {
 constexpr Method kMethods[] = {
     {"Cloud.GetAppFileChangelist", 1, 0},
     {"Cloud.EnumerateUserFiles", 1, 0},
-    {"Cloud.GetFileDetails", 2, 0},
     {"Cloud.ClientGetAppQuotaUsage", 1, 0},
-    {"Cloud.BeginHTTPUpload", 1, 3},
+    {"Cloud.BeginHTTPUpload", 1, 3, false, 5},
     {"Cloud.ClientFileDownload", 1, 2},
-    {"Cloud.ClientBeginFileUpload", 1, 6},
+    {"Cloud.ClientBeginFileUpload", 1, 6, false, 11},
     {"Cloud.GetUploadServerInfo", 1, 0},
     {"Cloud.CommitHTTPUpload", 2, 4},
     {"Cloud.ClientCommitFileUpload", 2, 4},
@@ -221,33 +221,6 @@ bool RewriteChangelist(uint32_t appId, const std::vector<Field>& fields,
     return true;
 }
 
-bool RewriteFileDetails(uint32_t appId, const std::vector<Field>& fields,
-                        std::vector<uint8_t>& out) {
-    if (!HasWire(fields, 1, 2)) return false;
-    const std::string nameSpace = Namespace(appId);
-    for (const auto& field : fields) {
-        if (field.number != 1) {
-            Append(out, field.raw);
-            continue;
-        }
-        std::vector<Field> file;
-        if (!Parse(field.value, file) || !HasWire(file, 1, 0) || !HasWire(file, 3, 2))
-            return false;
-        const auto* name = Last(file, 3);
-        if (!name || !String(name->value).starts_with(nameSpace)) return false;
-        const auto relative = String(name->value).substr(nameSpace.size());
-        if (relative.empty()) return false;
-        std::vector<uint8_t> rewritten;
-        for (const auto& item : file) {
-            if (item.number == 1) WriteVarint(rewritten, 1, appId);
-            else if (item.number == 3) WriteString(rewritten, 3, relative);
-            else Append(rewritten, item.raw);
-        }
-        WriteBytes(out, 1, rewritten);
-    }
-    return true;
-}
-
 } // namespace
 
 RequestRewrite RewriteRequest(std::string_view method, Bytes body) {
@@ -268,6 +241,19 @@ RequestRewrite RewriteRequest(std::string_view method, Bytes body) {
     }
     result.originalAppId = static_cast<uint32_t>(app->integer);
     if (result.originalAppId == kAppId) return result;
+    if (spec->sharingField) {
+        if (!HasWire(fields, spec->sharingField, 0)) {
+            result.status = RewriteStatus::Invalid;
+            return result;
+        }
+        const auto* shared = Last(fields, spec->sharingField);
+        // Public/shared files belong to Steam's native UGC flow. Commit requests
+        // omit this flag, so the runtime must retain each private begin's ownership.
+        if (shared && shared->integer != 0) {
+            result.sharedUpload = true;
+            return result;
+        }
+    }
     if (spec->name == "Cloud.EnumerateUserFiles") {
         result.status = RewriteStatus::Invalid;
         return result;
@@ -309,8 +295,6 @@ bool RewriteResponse(std::string_view method, uint32_t originalAppId, Bytes body
     bool success = true;
     if (method == "Cloud.GetAppFileChangelist")
         success = RewriteChangelist(originalAppId, fields, rewritten);
-    else if (method == "Cloud.GetFileDetails")
-        success = RewriteFileDetails(originalAppId, fields, rewritten);
     else if (method == "Cloud.ClientFileDownload")
         success = ReplaceInteger(fields, 1, originalAppId, rewritten);
     else

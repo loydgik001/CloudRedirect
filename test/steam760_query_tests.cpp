@@ -12,6 +12,7 @@
 namespace {
 using Bytes = std::vector<uint8_t>;
 constexpr uint32_t Game = 4459590;
+constexpr uint32_t Barotrauma = 602960;
 int checks = 0;
 
 void Check(bool value, const char* message) {
@@ -29,7 +30,7 @@ bool Write(void* object, const Bytes& bytes) {
     return true;
 }
 
-bool Managed(uint32_t app) { return app == Game; }
+bool Managed(uint32_t app) { return app == Game || app == Barotrauma; }
 
 uint64_t Number(const Bytes& bytes, uint32_t number) {
     const auto fields = PB::Parse(bytes.data(), bytes.size());
@@ -90,6 +91,73 @@ void CheckChangelist(const Bytes& response) {
     Check(files == 2 && tombstones == 1, "own files and tombstones remain in the query result");
     Check(Number(response, 1) == 9001 && Number(response, 90) == 0x12345678,
           "server change number and unknown metadata remain intact");
+}
+
+void WorkshopFileDetailsStayNative() {
+    for (const bool wrapper : {false, true}) {
+        PB::Writer request, routing, details, reply, replyHeader;
+        request.WriteVarint(1, 1234567890123456789ULL);
+        request.WriteVarint(2, Barotrauma);
+        routing.WriteVarint(3, Barotrauma);
+        routing.WriteFixed64(10, 987654321);
+        details.WriteVarint(1, Barotrauma);
+        details.WriteVarint(2, 1234567890123456789ULL);
+        details.WriteString(3, "Enhanced Mod List.zip");
+        details.WriteVarint(5, 123456);
+        details.WriteString(6, "https://workshop.example.invalid/content.zip");
+        reply.WriteSubmessage(1, details);
+        reply.WriteString(2, "rangecheck.example.invalid");
+        replyHeader.WriteVarint(3, Barotrauma);
+        replyHeader.WriteVarint(13, 1);
+
+        Bytes body = request.Data(), header = routing.Data(), response, responseHeader;
+        int flags[] = {static_cast<int>(Barotrauma), 17, 18, 19, 20};
+        int calls = 0;
+        const auto result = Steam760::DispatchQuery("Cloud.GetFileDetails#1",
+            &body, &response, wrapper ? &header : nullptr,
+            wrapper ? &responseHeader : nullptr, wrapper ? nullptr : flags, access, [&] {
+                ++calls;
+                Check(body == request.Data() && header == routing.Data() &&
+                          flags[0] == static_cast<int>(Barotrauma),
+                      "workshop UGC lookup keeps its original game AppID and routing");
+                response = reply.Data();
+                responseHeader = replyHeader.Data();
+                flags[2] = 1;
+                flags[3] = 1;
+                return true;
+            });
+        Check(result && *result && calls == 1,
+              "workshop UGC lookup succeeds through the native transport once");
+        Check(response == reply.Data() && responseHeader == replyHeader.Data(),
+              "workshop file size and download URL reach Steam unchanged");
+        Check(body == request.Data() && header == routing.Data() && flags[3] == 1,
+              "workshop lookup preserves caller input and native result");
+    }
+}
+
+void NativeUgcTransportResults() {
+    auto nativeAccess = access;
+    nativeAccess.serialize = [](void*, Bytes&) -> bool {
+        throw std::runtime_error("UGC passthrough must not serialize caller objects");
+    };
+    for (const auto* method : {"Cloud.GetFileDetails", "Cloud.GetFileDetails#1",
+                               "Cloud.GetFileDetails#2"}) {
+        for (const bool sent : {false, true}) {
+            int flags[] = {static_cast<int>(Barotrauma), 0, 0, 0};
+            int calls = 0;
+            const auto result = Steam760::DispatchQuery(method, nullptr, nullptr,
+                nullptr, nullptr, flags, nativeAccess, [&] {
+                    ++calls;
+                    flags[2] = 7;
+                    flags[3] = 15;
+                    return sent;
+                });
+            Check(result && *result == sent && calls == 1,
+                  "native UGC transport success or failure is preserved for every method version");
+            Check(flags[0] == static_cast<int>(Barotrauma) && flags[2] == 7 && flags[3] == 15,
+                  "native UGC routing and server errors remain unchanged");
+        }
+    }
 }
 
 void NonYieldingLoginQuery() {
@@ -174,7 +242,7 @@ void WrapperAndNestedDirectQuery() {
     CheckChangelist(response);
 }
 
-void QueryWhitelistAndFileDetails() {
+void QueryWhitelist() {
     for (const auto* method : {"Cloud.ClientGetAppQuotaUsage#1", "Cloud.GetUploadServerInfo#1"}) {
         PB::Writer request, reply;
         request.WriteVarint(1, Game);
@@ -194,35 +262,6 @@ void QueryWhitelistAndFileDetails() {
         Check(result && *result && calls == 1 && response == reply.Data(),
               "quota and upload-server metadata use the original response unchanged");
         Check(body == request.Data(), "query whitelist restores request");
-    }
-
-    for (const uint32_t owner : {Game, uint32_t(123)}) {
-        PB::Writer request, file, reply;
-        request.WriteVarint(2, Game);
-        request.WriteFixed64(1, 99112233);
-        file.WriteVarint(1, 760);
-        file.WriteString(3, "st/" + std::to_string(owner) + "/dir/save.sav");
-        reply.WriteSubmessage(1, file);
-        Bytes body = request.Data(), response;
-        int flags[] = {static_cast<int>(Game), 0, 0, 0};
-        const auto result = Steam760::DispatchQuery("Cloud.GetFileDetails#1", &body, &response,
-            nullptr, nullptr, flags, access, [&] {
-                Check(Number(body, 2) == 760 && Number(body, 1) == 99112233,
-                      "details query preserves file identity and uses AppID field 2");
-                response = reply.Data();
-                flags[3] = 1;
-                return true;
-            });
-        Check(result && *result == (owner == Game), "foreign namespace details are rejected");
-        Check(body == request.Data(), "details query restores input after success or rejection");
-        if (owner == Game) {
-            const auto fields = PB::Parse(response.data(), response.size());
-            const auto* item = PB::FindField(fields, 1);
-            const auto details = PB::Parse(item->data, item->dataLen);
-            Check(PB::FindField(details, 1)->varintVal == Game &&
-                      PB::GetString(details, 3) == "dir/save.sav",
-                  "details response restores the game and relative filename");
-        }
     }
 }
 
@@ -345,9 +384,11 @@ void InvalidAndExceptionPaths() {
 
 int main() {
     try {
+        WorkshopFileDetailsStayNative();
+        NativeUgcTransportResults();
         NonYieldingLoginQuery();
         WrapperAndNestedDirectQuery();
-        QueryWhitelistAndFileDetails();
+        QueryWhitelist();
         NativeFailuresRemainFailures();
         PassThroughAndActiveMethods();
         InvalidAndExceptionPaths();

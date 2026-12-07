@@ -191,6 +191,7 @@ std::vector<fs::path> RemoteFiles() {
 struct Response {
     std::string bytes;
     int result = 1;
+    bool waitForCommit = false;
 };
 struct Batch {
     std::set<std::string> uploads;
@@ -419,6 +420,8 @@ uint64_t SendMethod(void*, const char* method, const void* input,
     } else {
         response.result = 21;
     }
+    response.waitForCommit = name == "Cloud.ClientCommitFileUpload#1" &&
+        Control("hold_commit_response.txt") == "1";
     const auto handle = nextHandle++;
     responses.emplace(handle, std::move(response));
     return handle;
@@ -427,6 +430,10 @@ bool ResponseInfo(void*, uint64_t handle, uint32_t* size, int* result) {
     std::lock_guard lock(responseMutex);
     const auto found = responses.find(handle);
     if (found == responses.end()) return false;
+    if (found->second.waitForCommit && Control("hold_commit_response.txt") == "1") {
+        std::ofstream(ControlRoot() / "commit_response_waiting.txt", std::ios::binary) << "1";
+        return false;
+    }
     *size = static_cast<uint32_t>(found->second.bytes.size());
     *result = found->second.result;
     return true;

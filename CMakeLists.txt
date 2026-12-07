@@ -61,7 +61,6 @@ set(CR_SO_VERSION "${CR_RELEASE_VERSION}+${GIT_SHA}")
 
 set(COMMON_SOURCES
     src/common/protobuf.cpp
-    src/common/steam760_rpc.cpp
     src/common/json.cpp
     src/common/coop_yield.cpp
     src/common/vdf.cpp
@@ -100,6 +99,7 @@ set(COMMON_SOURCES
 # ── Platform-specific sources ───────────────────────────────────────────
 
 set(PROVIDER_SOURCES
+    src/providers/cloud_provider_factory.cpp
     src/providers/google_drive.cpp
     src/providers/onedrive.cpp
     src/providers/local_disk_provider.cpp
@@ -120,6 +120,8 @@ if(WIN32)
         "${CMAKE_CURRENT_BINARY_DIR}/cloud_redirect.rc"
         src/platform/win/dllmain.cpp
         src/platform/win/cr_api.cpp
+        src/common/steam760_rpc.cpp
+        src/providers/steam760_rpc_backend.cpp
         src/providers/steam760_provider.cpp
         src/providers/steam760_client.cpp
         src/platform/win/steam760_runtime.cpp
@@ -236,6 +238,11 @@ install(DIRECTORY docs/ DESTINATION share/doc/CloudRedirect/docs)
 
 include(CTest)
 if(BUILD_TESTING)
+    # Keep test executables, fixture DLLs and import libraries apart from the plugin.
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+    set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tests")
+
     add_executable(stats_binary_tests
         test/stats_binary_tests.cpp
         src/common/stats_binary.cpp
@@ -272,6 +279,16 @@ if(BUILD_TESTING)
     set_tests_properties(steam760_notification_tests PROPERTIES TIMEOUT 10)
 
     if(WIN32)
+        add_executable(cloud_rpc_backend_tests
+            test/cloud_rpc_backend_tests.cpp
+            src/providers/steam760_rpc_backend.cpp
+            src/common/steam760_rpc.cpp
+            src/common/protobuf.cpp
+        )
+        target_include_directories(cloud_rpc_backend_tests PRIVATE src/common src/platform/win)
+        add_test(NAME cloud_rpc_backend_tests COMMAND cloud_rpc_backend_tests)
+        set_tests_properties(cloud_rpc_backend_tests PROPERTIES TIMEOUT 10)
+
         add_executable(cloud_stats_sync_tests
             test/cloud_stats_sync_tests.cpp
             src/common/cloud_stats_sync.cpp
@@ -329,6 +346,21 @@ if(BUILD_TESTING)
         target_include_directories(steam760_runtime_tests PRIVATE src/common src/providers src/platform/win)
         target_compile_definitions(steam760_runtime_tests PRIVATE MINIZ_NO_STDIO)
         target_link_libraries(steam760_runtime_tests PRIVATE winhttp bcrypt ws2_32 iphlpapi Crypt32 Shell32 Advapi32)
+        add_executable(steam760_download_cache_tests
+            test/steam760_download_cache_tests.cpp
+            src/platform/win/http_server.cpp
+            src/platform/win/http_util.cpp
+            src/platform/win/platform_win.cpp
+            src/common/miniz.c
+            src/common/miniz_tdef.c
+            src/common/miniz_tinfl.c
+            src/common/miniz_zip.c
+        )
+        target_include_directories(steam760_download_cache_tests PRIVATE src/common src/platform/win)
+        target_compile_definitions(steam760_download_cache_tests PRIVATE MINIZ_NO_STDIO)
+        target_link_libraries(steam760_download_cache_tests PRIVATE winhttp ws2_32 iphlpapi Crypt32 Shell32 Advapi32)
+        add_test(NAME steam760_download_cache_tests COMMAND steam760_download_cache_tests)
+        set_tests_properties(steam760_download_cache_tests PROPERTIES TIMEOUT 15)
         find_package(Python3 COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
             add_library(steam760_client_fixture SHARED test/steam760_client_fixture.cpp)
@@ -345,6 +377,10 @@ if(BUILD_TESTING)
             add_test(NAME cli_host_tests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/test/cli_host_tests.py" "$<TARGET_FILE:cloud_redirect>")
             set_tests_properties(cli_host_tests PROPERTIES TIMEOUT 25)
+            add_test(NAME steam760_cli_failure_tests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/test/steam760_cli_failure_tests.py"
+                "$<TARGET_FILE:cloud_redirect>" "$<TARGET_FILE:steam760_client_fixture>")
+            set_tests_properties(steam760_cli_failure_tests PROPERTIES TIMEOUT 35)
         endif()
     endif()
 endif()

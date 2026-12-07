@@ -71,7 +71,9 @@ bool HasLocalBlob(uint32_t accountId, uint32_t appId,
 int GarbageCollectBlobs(uint32_t accountId, uint32_t appId);
 
 bool SyncFromCloud(uint32_t accountId, uint32_t appId);
-std::vector<uint32_t> SyncAllFromCloud(uint32_t accountId);
+// Returns whether the complete account inventory was read. The output retains
+// apps visited by the existing sync loop, not a per-app success guarantee.
+bool SyncAllFromCloud(uint32_t accountId, std::vector<uint32_t>& outSyncedApps);
 
 // Pauses background uploads so foreground SyncFromCloud doesn't queue behind sweeps.
 struct ForegroundSyncScope {

@@ -1102,9 +1102,17 @@ std::string CmdSyncAllRemoteApps(const std::string& provider, const std::string&
     PendingOpsJournal::Init(storageRoot);
     CloudStorage::Init(cloudRoot, std::move(prov));
 
-    auto syncedApps = CloudStorage::SyncAllFromCloud(parsedAccountId);
+    std::vector<uint32_t> syncedApps;
+    const bool inventoryComplete = CloudStorage::SyncAllFromCloud(parsedAccountId, syncedApps);
     CloudWorkQueue::DrainQueue();
     CloudStorage::Shutdown();
+    if (!inventoryComplete) {
+        return JsonObject({
+            {"success", JsonBool(false)},
+            {"inventory_complete", JsonBool(false)},
+            {"error", JsonString("Failed to read complete account inventory")}
+        });
+    }
 
     std::ostringstream apps;
     apps << "[";
@@ -1118,6 +1126,7 @@ std::string CmdSyncAllRemoteApps(const std::string& provider, const std::string&
 
     return JsonObject({
         {"success", JsonBool(true)},
+        {"inventory_complete", JsonBool(true)},
         {"synced_apps", apps.str()},
         {"count", JsonInt(static_cast<int64_t>(syncedApps.size()))}
     });
@@ -1712,7 +1721,7 @@ private:
 };
 #endif
 
-int RunCli(int argc, char** argv) {
+int RunCli(int argc, char** argv) try {
     // Skip program name and "--cli"
     if (argc < 3) {
         PrintUsage();
@@ -1725,9 +1734,8 @@ int RunCli(int argc, char** argv) {
     // Steam's in-process client may print diagnostics while these commands run.
     // Reserve stdout for their final JSON response and preserve diagnostics.
     ScopedSteamDiagnostics diagnostics;
-    const bool steam760 = argc > 3 && strcmp(argv[3], "steam760") == 0 &&
-        (strcmp(command, "provider-files") == 0 || strcmp(command, "list-all-stats") == 0);
-    if (steam760 && !diagnostics.Redirect()) {
+    const auto diagnosticProvider = argc > 3 ? CreateCloudProvider(argv[3]) : nullptr;
+    if (diagnosticProvider && diagnosticProvider->RequiresSteamSession() && !diagnostics.Redirect()) {
         printf("%s\n", JsonError("Cannot separate Steam diagnostics from the JSON response").c_str());
         return 1;
     }
@@ -1880,6 +1888,10 @@ int RunCli(int argc, char** argv) {
     // Check if result indicates success
     return (result.find("\"success\":true") != std::string::npos ||
             result.find("\"authenticated\":true") != std::string::npos) ? 0 : 1;
+} catch (const std::exception& error) {
+    // Stack unwinding closes providers and restores the JSON output stream.
+    printf("%s\n", JsonError(std::string("Cloud request failed: ") + error.what()).c_str());
+    return 1;
 }
 
 } // namespace CloudRedirectCli

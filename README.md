@@ -17,7 +17,7 @@ preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
 ## Releases
 
-Version **2.6.15** plugin packages contain only:
+Version **2.6.16** plugin packages contain only:
 
 - `cloud_redirect.dll`
 - `cloud_redirect.dll.sha256`
@@ -62,8 +62,9 @@ loopback HTTP server, then complete through server upload and commit requests.
 Batch IDs remain attached to uploads and deletions. Blocking completion waits
 for the server's reply; completion notifications validate the local batch and
 use Steam's existing notification transport. Changelist adaptation preserves root tokens,
-timestamps, tombstones, change numbers and delta status. Download replies restore the
-original game's AppID. Other-game file details are rejected. Legacy
+timestamps, tombstones, change numbers and delta status. Save download replies restore the
+original game's AppID. UGC file details and explicitly public or shared uploads use Steam's
+original transport. Legacy
 `Cloud.EnumerateUserFiles` is rejected for redirected games because its
 pagination cannot produce a complete per-game inventory.
 
@@ -143,6 +144,8 @@ cmake --install build --config Release --prefix build/package
 ```
 
 For a core-only build without test executables, pass `-DBUILD_TESTING=OFF`.
+With tests enabled, their executables and fixture libraries are written to
+`build/tests/<configuration>`, separate from the plugin in `build/Release`.
 Install places the DLL under `bin`, the API header under `include/CloudRedirect`
 and the README/license under `share/doc/CloudRedirect`. Release attachments
 remain the DLL and checksum only. Tests cover native RPC and notification
@@ -151,4 +154,4 @@ routing, active game transfers, provider operations and the host CLI.
 Linux core sources remain available for native integration. Desktop packaging
 and a standalone Linux launcher are not maintained by this fork.
 
-See [v2.6.15 release notes](docs/releases/v2.6.15.md).
+See [v2.6.16 release notes](docs/releases/v2.6.16.md).

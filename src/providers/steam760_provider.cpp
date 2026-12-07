@@ -160,56 +160,56 @@ ICloudProvider::ExistsStatus Steam760Provider::CheckExists(const std::string& pa
 }
 
 std::vector<ICloudProvider::FileInfo> Steam760Provider::List(const std::string& prefix) {
+    account_.store(0);
+    uint32_t expected = 0;
+    const bool metadata = view_ == CloudProviderView::Repository;
+    if (!initialized_.load()) throw Steam760Native::Error("steam760_provider_not_initialized");
+    if (!LogicalPath(prefix, true, metadata, expected))
+        throw Steam760Native::Error("invalid_cloud_logical_prefix");
+    Steam760Native::Client client(steamPath_);
+    const auto account = client.AccountId();
+    if (expected && account != expected) throw Steam760Native::Error("steam_account_mismatch");
+    const auto accountText = std::to_string(account);
+    const auto metadataPrefix = "cr/" + accountText + "/";
+    std::vector<Steam760Native::File> inventory;
+    client.List(inventory);
     std::vector<FileInfo> files;
-    ListChecked(prefix, files);
+    std::unordered_set<std::string> seen;
+    for (const auto& file : inventory) {
+        std::string logical;
+        if (metadata) {
+            if (!file.name.starts_with(metadataPrefix)) continue;
+            logical = file.name.substr(3);
+        } else {
+            if (file.name.starts_with("st\\")) throw Steam760Native::Error("invalid_cloud_inventory");
+            if (!file.name.starts_with("st/")) continue;
+            logical = accountText + "/" + file.name.substr(3);
+        }
+        uint32_t fileAccount = 0;
+        if (!LogicalPath(logical, false, metadata, fileAccount) ||
+            file.timestamp > uint64_t((std::numeric_limits<int64_t>::max)()) ||
+            !seen.insert(logical).second) throw Steam760Native::Error("invalid_cloud_inventory");
+        if (!InPrefix(logical, prefix)) continue;
+        FileInfo entry;
+        entry.path = std::move(logical);
+        entry.size = file.size;
+        entry.modifiedTime = file.timestamp;
+        files.push_back(std::move(entry));
+    }
+    std::sort(files.begin(), files.end(), [](const auto& left, const auto& right) {
+        return left.path < right.path;
+    });
+    if (!initialized_.load()) throw Steam760Native::Error("steam760_provider_not_initialized");
+    account_.store(account);
     return files;
 }
 
 bool Steam760Provider::ListChecked(const std::string& prefix, std::vector<FileInfo>& outFiles,
                                   bool* outComplete) {
-    account_.store(0);
     outFiles.clear();
     if (outComplete) *outComplete = false;
-    uint32_t expected = 0;
-    const bool metadata = view_ == CloudProviderView::Repository;
-    if (!initialized_.load() || !LogicalPath(prefix, true, metadata, expected)) return false;
     try {
-        Steam760Native::Client client(steamPath_);
-        const auto account = client.AccountId();
-        if (expected && account != expected) return false;
-        const auto accountText = std::to_string(account);
-        const auto metadataPrefix = "cr/" + accountText + "/";
-        std::vector<Steam760Native::File> inventory;
-        client.List(inventory);
-        std::vector<FileInfo> files;
-        std::unordered_set<std::string> seen;
-        for (const auto& file : inventory) {
-            std::string logical;
-            if (metadata) {
-                if (!file.name.starts_with(metadataPrefix)) continue;
-                logical = file.name.substr(3);
-            } else {
-                if (file.name.starts_with("st\\")) return false;
-                if (!file.name.starts_with("st/")) continue;
-                logical = accountText + "/" + file.name.substr(3);
-            }
-            uint32_t fileAccount = 0;
-            if (!LogicalPath(logical, false, metadata, fileAccount) ||
-                file.timestamp > uint64_t((std::numeric_limits<int64_t>::max)()) ||
-                !seen.insert(logical).second) return false;
-            if (!InPrefix(logical, prefix)) continue;
-            FileInfo entry;
-            entry.path = std::move(logical);
-            entry.size = file.size;
-            entry.modifiedTime = file.timestamp;
-            files.push_back(std::move(entry));
-        }
-        std::sort(files.begin(), files.end(), [](const auto& left, const auto& right) {
-            return left.path < right.path;
-        });
-        if (!initialized_.load()) return false;
-        outFiles = std::move(files);
-        account_.store(account);
+        outFiles = List(prefix);
         if (outComplete) *outComplete = true;
         return true;
     } catch (const std::runtime_error& error) {

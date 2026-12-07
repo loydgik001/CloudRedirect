@@ -12,7 +12,7 @@ namespace Steam760 {
 struct QueryAccess {
     bool (*serialize)(void*, std::vector<uint8_t>&);
     bool (*parse)(void*, const std::vector<uint8_t>&);
-    bool (*managed)(uint32_t);
+    std::function<bool(uint32_t)> managed;
     std::function<std::optional<int32_t>(void* responseHeader, int* flags)> result;
 };
 
@@ -33,6 +33,11 @@ std::optional<bool> DispatchQuery(
     void* requestHeader, void* responseHeader, int* flags,
     const QueryAccess& access, Original original) {
     if (!IsQueryMethod(method)) return std::nullopt;
+
+    // UGC details also serve Workshop downloads. The request identifies a UGC
+    // handle, not a save filename, so neither its routing nor reply is ours.
+    const std::string_view name(method);
+    if (name.substr(0, name.find('#')) == "Cloud.GetFileDetails") return original();
 
     std::vector<uint8_t> requestBytes;
     if (!requestBody || !access.serialize(requestBody, requestBytes)) return false;

@@ -17,17 +17,19 @@ struct RequestRewrite {
     RewriteStatus status = RewriteStatus::PassThrough;
     uint32_t originalAppId = 0;
     std::vector<uint8_t> body;
+    bool sharedUpload = false;
 };
 
 // Namespace files as st/<originalAppId>/<originalName>. Unknown methods and an
 // already-760 request pass through. Malformed messages are rejected as a whole.
+// GetFileDetails is a native UGC lookup (including Workshop), not a save request.
+// Explicit public/shared upload requests also retain native Steam ownership.
 // EnumerateUserFiles is rejected: its server pagination cannot be scoped by a
 // filename prefix. Normal client synchronization uses GetAppFileChangelist.
 RequestRewrite RewriteRequest(std::string_view method, std::span<const uint8_t> body);
 
 // Call only for a successful original Steam RPC. Unknown metadata, change
 // numbers, tombstones, URLs, upload instructions, and server quotas are retained.
-// A file detail belonging to another namespace is rejected, not returned empty.
 bool RewriteResponse(std::string_view method, uint32_t originalAppId,
                      std::span<const uint8_t> body, std::vector<uint8_t>& out);
 

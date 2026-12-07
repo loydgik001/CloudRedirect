@@ -45,7 +45,6 @@ void RequestMethods() {
     struct RequestCase { const char* method; uint32_t app; uint32_t filename; };
     const RequestCase cases[] = {
         {"Cloud.GetAppFileChangelist#1", 1, 0},
-        {"Cloud.GetFileDetails#1", 2, 0},
         {"Cloud.ClientGetAppQuotaUsage#1", 1, 0},
         {"Cloud.BeginHTTPUpload#1", 1, 3},
         {"Cloud.ClientFileDownload#1", 1, 2},
@@ -140,6 +139,53 @@ void PassThroughAndUnsupportedPagination() {
           Steam760::RewriteStatus::PassThrough, "absent AppID does not invent a game");
 }
 
+void SharedUploadsStayNative() {
+    struct UploadCase { const char* method; uint32_t filename, shared; };
+    for (const auto& item : {
+             UploadCase{"Cloud.BeginHTTPUpload#1", 3, 5},
+             UploadCase{"Cloud.ClientBeginFileUpload#1", 6, 11}}) {
+        for (const bool shared : {true, false}) {
+            PB::Writer request;
+            request.WriteVarint(1, kGame);
+            request.WriteString(item.filename, "Workshop/content.zip");
+            request.WriteVarint(item.shared, shared);
+            const auto before = request.Data();
+            const auto result = Steam760::RewriteRequest(item.method, before);
+            Check(result.status == (shared ? Steam760::RewriteStatus::PassThrough :
+                                             Steam760::RewriteStatus::Rewritten),
+                  shared ? "public/shared uploads keep native Steam ownership" :
+                           "private save uploads retain Steam760 redirection");
+            Check(request.Data() == before, "upload routing does not mutate caller input");
+            if (shared) {
+                Check(result.body.empty(), "native shared upload has no rewritten request");
+            } else {
+                const auto fields = Parse(result.body);
+                Check(Integer(fields, 1) == 760 &&
+                          Text(fields, item.filename) == "st/264710/Workshop/content.zip" &&
+                          Integer(fields, item.shared) == 0,
+                      "private save retains its explicit false sharing flag");
+            }
+        }
+        for (const bool last : {false, true}) {
+            PB::Writer request;
+            request.WriteVarint(1, kGame);
+            request.WriteString(item.filename, "content.zip");
+            request.WriteVarint(item.shared, !last);
+            request.WriteVarint(item.shared, last);
+            Check(Steam760::RewriteRequest(item.method, request.Data()).status ==
+                      (last ? Steam760::RewriteStatus::PassThrough : Steam760::RewriteStatus::Rewritten),
+                  "upload sharing follows protobuf last-one-wins semantics");
+        }
+        PB::Writer malformed;
+        malformed.WriteVarint(1, kGame);
+        malformed.WriteString(item.filename, "content.zip");
+        malformed.WriteString(item.shared, "true");
+        Check(Steam760::RewriteRequest(item.method, malformed.Data()).status ==
+                  Steam760::RewriteStatus::Invalid,
+              "malformed sharing flag is rejected at the protobuf boundary");
+    }
+}
+
 void SingularAppIdUsesLastValue() {
     PB::Writer request;
     request.WriteVarint(1, 111);
@@ -225,7 +271,7 @@ void ChangelistNamespacesAndRootTokens() {
           "a genuinely empty namespace preserves its server cursor");
 }
 
-void DownloadsDetailsAndQuotas() {
+void DownloadsAndQuotas() {
     PB::Writer download;
     download.WriteVarint(1, 760);
     download.WriteVarint(2, 4096);
@@ -246,26 +292,6 @@ void DownloadsDetailsAndQuotas() {
     Check(Steam760::RewriteResponse("Cloud.ClientFileDownload#1", kGame, download.Data(), out) &&
           out == expectedDownload, "download AppID restored while URL, SHA and HTTP headers retained exactly");
 
-    PB::Writer detail;
-    detail.WriteVarint(1, 760);
-    detail.WriteVarint(2, 123456789);
-    detail.WriteString(3, "st/264710/remote/slot.sav");
-    detail.WriteString(6, "https://cloud.example.invalid/opaque");
-    PB::Writer response;
-    response.WriteSubmessage(1, detail);
-    response.WriteString(2, "rangecheck.example.invalid");
-    Check(Steam760::RewriteResponse("Cloud.GetFileDetails#1", kGame, response.Data(), out),
-          "file detail from namespace accepted");
-    const auto top = Parse(out);
-    const auto* nested = PB::FindField(top, 1);
-    const auto file = PB::Parse(nested->data, nested->dataLen);
-    Check(Integer(file, 1) == kGame && Integer(file, 2) == 123456789 &&
-          Text(file, 3) == "remote/slot.sav" && Text(top, 2) == "rangecheck.example.invalid",
-          "file detail game/name restored and UGC identity retained");
-    const Bytes prior = out;
-    Check(!Steam760::RewriteResponse("Cloud.GetFileDetails#1", 999, response.Data(), out) && out == prior,
-          "cross-game UGC lookup rejected without producing a fake empty response");
-
     PB::Writer quota;
     quota.WriteVarint(1, 500);
     quota.WriteVarint(2, 18000000);
@@ -277,6 +303,33 @@ void DownloadsDetailsAndQuotas() {
     commit.WriteVarint(1, 0);
     Check(Steam760::RewriteResponse("Cloud.CommitHTTPUpload#1", kGame, commit.Data(), out) &&
           out == commit.Data(), "negative commit result never rewritten to success");
+}
+
+void UgcDetailsStayNative() {
+    for (const auto* method : {"Cloud.GetFileDetails", "Cloud.GetFileDetails#1",
+                               "Cloud.GetFileDetails#2"}) {
+        for (const uint32_t app : {uint32_t(0), kGame, uint32_t(760)}) {
+            PB::Writer request, detail, response;
+            request.WriteVarint(1, 1234567890123456789ULL);
+            if (app) request.WriteVarint(2, app);
+            const auto result = Steam760::RewriteRequest(method, request.Data());
+            Check(result.status == Steam760::RewriteStatus::PassThrough &&
+                      result.originalAppId == 0 && result.body.empty(),
+                  "UGC details are never claimed by the active save runtime");
+
+            detail.WriteVarint(1, app);
+            detail.WriteVarint(2, 1234567890123456789ULL);
+            detail.WriteString(3, "Workshop/content.zip");
+            detail.WriteVarint(5, 123456);
+            detail.WriteString(6, "https://workshop.example.invalid/content.zip");
+            response.WriteSubmessage(1, detail);
+            response.WriteString(2, "rangecheck.example.invalid");
+            Bytes out;
+            Check(Steam760::RewriteResponse(method, kGame, response.Data(), out) &&
+                      out == response.Data(),
+                  "UGC detail replies retain game, handle, filename, nonzero size and download URL");
+        }
+    }
 }
 
 void RoutingHeader() {
@@ -350,12 +403,14 @@ void MalformedPacketsAreAtomic() {
 } // namespace
 
 int main() {
+    SharedUploadsStayNative();
     RequestMethods();
     BatchAndOpaqueFields();
     PassThroughAndUnsupportedPagination();
     SingularAppIdUsesLastValue();
     ChangelistNamespacesAndRootTokens();
-    DownloadsDetailsAndQuotas();
+    DownloadsAndQuotas();
+    UgcDetailsStayNative();
     RoutingHeader();
     MalformedPacketsAreAtomic();
     std::printf("Steam760 RPC tests passed (%d checks).\n", checks);
