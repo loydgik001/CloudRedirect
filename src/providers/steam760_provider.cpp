@@ -1,18 +1,49 @@
 #include "steam760_provider.h"
 #include "json.h"
 #include "log.h"
+#include "steam760_runtime.h"
 
+#include <chrono>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 
 namespace fs = std::filesystem;
 namespace {
 constexpr size_t MaxFileBytes = 64 * 1024 * 1024;
+
+// AppID 760 rejects same-account metadata reads and writes with EResult 10
+// (Busy) or 108 (TooManyPending) while a game exit batch occupies the account's
+// upload slots. Wait for the batch instead of reporting a transient metadata
+// sync failure.
+template <typename Operation>
+auto RetryWhileGameBatch(const char* action, Operation&& operation) -> decltype(operation()) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    bool announced = false;
+    for (;;) {
+        try {
+            return operation();
+        } catch (const Steam760Native::Error& error) {
+            if ((error.result == 10 || error.result == 108) &&
+                Steam760Runtime::HasActiveGameBatch() &&
+                std::chrono::steady_clock::now() < deadline) {
+                if (!announced) {
+                    LOG("[Steam760Provider] %s waiting for the active game upload batch: %s",
+                        action, error.what());
+                    announced = true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                continue;
+            }
+            throw;
+        }
+    }
+}
 
 fs::path Path(const std::string& value) {
     return fs::path(std::u8string(value.begin(), value.end()));
@@ -104,7 +135,9 @@ bool Steam760Provider::Upload(const std::string& path, const uint8_t* data, size
     try {
         Steam760Native::Client client(steamPath_);
         if (client.AccountId() != expected) return false;
-        return client.Write(NativePath(path), data, length);
+        return RetryWhileGameBatch("upload", [&] {
+            return client.Write(NativePath(path), data, length);
+        });
     } catch (const std::runtime_error& error) {
         Failure("upload", error);
         return false;
@@ -119,7 +152,9 @@ bool Steam760Provider::Download(const std::string& path, std::vector<uint8_t>& o
     try {
         Steam760Native::Client client(steamPath_);
         if (client.AccountId() != expected) return false;
-        return client.Read(NativePath(path), outData);
+        return RetryWhileGameBatch("download", [&] {
+            return client.Read(NativePath(path), outData);
+        });
     } catch (const std::runtime_error& error) {
         Failure("download", error);
         return false;

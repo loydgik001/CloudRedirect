@@ -17,7 +17,7 @@ preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
 ## Releases
 
-Version **2.6.16** plugin packages contain only:
+Version **2.6.17** plugin packages contain only:
 
 - `cloud_redirect.dll`
 - `cloud_redirect.dll.sha256`
@@ -61,7 +61,10 @@ performs server HTTP transfers directly. Game uploads enter through the core's
 loopback HTTP server, then complete through server upload and commit requests.
 Batch IDs remain attached to uploads and deletions. Blocking completion waits
 for the server's reply; completion notifications validate the local batch and
-use Steam's existing notification transport. Changelist adaptation preserves root tokens,
+use Steam's existing notification transport. Metadata reads and writes wait while
+an active game batch occupies the account's upload slots. Transient upload commits
+are retried, and duplicate commit or delete acknowledgements remain idempotent.
+Changelist adaptation preserves root tokens,
 timestamps, tombstones, change numbers and delta status. Save download replies restore the
 original game's AppID. UGC file details and explicitly public or shared uploads use Steam's
 original transport. Legacy
@@ -84,6 +87,16 @@ cloud files.
 A live provider upload, download and delete round trip has been verified.
 Gameplay synchronization and restoration between two machines remain
 unverified.
+
+The host may read the shared AppID 760 quota through:
+
+```text
+provider-quota steam760 <absolute-init-path>
+```
+
+The response includes the observed `identity`, `used_bytes`, `used_files`,
+`max_bytes` and `max_files`. Quota use is shared with screenshots and other
+AppID 760 data.
 
 ### Achievement upload format
 
@@ -154,4 +167,4 @@ routing, active game transfers, provider operations and the host CLI.
 Linux core sources remain available for native integration. Desktop packaging
 and a standalone Linux launcher are not maintained by this fork.
 
-See [v2.6.16 release notes](docs/releases/v2.6.16.md).
+See [v2.6.17 release notes](docs/releases/v2.6.17.md).

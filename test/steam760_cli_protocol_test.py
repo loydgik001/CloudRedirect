@@ -81,6 +81,7 @@ def main() -> int:
         responses: dict[str, dict] = {}
         for command in (
             ["provider-files", "steam760", str(configuration), str(request)],
+            ["provider-quota", "steam760", str(configuration)],
             ["list-all-stats", "steam760"],
         ):
             result = root / f"{command[0]}.json"
@@ -105,11 +106,14 @@ def main() -> int:
         files = responses["provider-files"]
         assert files["identity"] == "123" and files["complete"] is True
         assert [entry["path"] for entry in files["entries"]] == ["123/12/存档 空格/slot.sav"]
+        quota = responses["provider-quota"]
+        assert quota["identity"] == "123" and quota["used_files"] == 2 and quota["max_files"] == 10000
+        assert quota["used_bytes"] > 0 and quota["max_bytes"] == 20_000_000_000, quota
         apps = responses["list-all-stats"]["apps"]
         assert len(apps) == 1 and apps[0]["account_id"] == "123" and apps[0]["app_id"] == "440"
         assert json.loads(apps[0]["content"]) == stats["440"]
         assert not any(cache.rglob("*")), "CLI accessed the local Steam cache"
-        print("PASS: actual worker provider-files and list-all-stats return strict JSON with Steam diagnostics on stderr")
+        print("PASS: actual worker provider-files, provider-quota and list-all-stats return strict JSON with Steam diagnostics on stderr")
     return 0
 
 

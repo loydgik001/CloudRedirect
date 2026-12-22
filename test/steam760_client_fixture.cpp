@@ -66,6 +66,15 @@ std::string Control(const char* name) {
         value.pop_back();
     return value;
 }
+uint32_t ConsumeError(const char* name) {
+    const auto text = Control(name);
+    if (text.empty()) return 0;
+    std::error_code error;
+    fs::remove(ControlRoot() / name, error);
+    uint32_t result = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() ? result : 0;
+}
 void Trace(std::string_view value) {
     static std::mutex mutex;
     std::lock_guard lock(mutex);
@@ -220,8 +229,20 @@ uint64_t SendMethod(void*, const char* method, const void* input,
     const auto appField = name == "Cloud.CommitHTTPUpload#1" ||
         name == "Cloud.ClientCommitFileUpload#1" || name == "Cloud.Delete#1"
         ? 2U : 1U;
+    const auto failOnce = name == "Cloud.ClientCommitFileUpload#1"
+        ? ConsumeError("commit_fail_once.txt")
+        : name == "Cloud.ClientFileDownload#1"
+            ? ConsumeError("download_fail_once.txt")
+            : name == "Cloud.BeginHTTPUpload#1"
+                ? ConsumeError("upload_fail_once.txt") : 0;
+    const auto duplicateCommit = name == "Cloud.ClientCommitFileUpload#1"
+        ? ConsumeError("commit_duplicate_once.txt") : 0;
+    const auto duplicateDelete = name == "Cloud.Delete#1" && GetNumber(request, 3) == 0
+        ? ConsumeError("delete_duplicate_once.txt") : 0;
     if (GetNumber(request, appField) != 760) {
         response.result = 8;
+    } else if (failOnce) {
+        response.result = static_cast<int>(failOnce);
     } else if (Control("fail_method.txt") == name ||
         Narrow(Environment(L"FL_CLOUD760_FAIL_METHOD")) == name) {
         response.result = 2;
@@ -409,17 +430,21 @@ uint64_t SendMethod(void*, const char* method, const void* input,
                     for (const auto& filename : value.deleted) fs::remove(RemoteFile(filename));
                 }
             }
-            for (const auto& filename : value.uploads) {
-                fs::remove(UploadFile(filename));
-                pendingUploads.erase(filename);
-                pendingTimestamps.erase(filename);
-                pendingPlatforms.erase(filename);
+            if (response.result == 1) {
+                for (const auto& filename : value.uploads) {
+                    fs::remove(UploadFile(filename));
+                    pendingUploads.erase(filename);
+                    pendingTimestamps.erase(filename);
+                    pendingPlatforms.erase(filename);
+                }
+                batches.erase(batch);
             }
-            batches.erase(batch);
         }
     } else {
         response.result = 21;
     }
+    if (duplicateCommit && response.result == 1) response.result = static_cast<int>(duplicateCommit);
+    if (duplicateDelete && response.result == 1) response.result = static_cast<int>(duplicateDelete);
     response.waitForCommit = name == "Cloud.ClientCommitFileUpload#1" &&
         Control("hold_commit_response.txt") == "1";
     const auto handle = nextHandle++;

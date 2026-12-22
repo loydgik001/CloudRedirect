@@ -82,6 +82,18 @@ std::vector<uint8_t> Read(const fs::path& path) {
     return {std::istreambuf_iterator<char>(file), {}};
 }
 
+size_t Occurrences(const std::string& text, const std::string& needle) {
+    size_t count = 0, offset = 0;
+    while ((offset = text.find(needle, offset)) != std::string::npos) {
+        ++count;
+        offset += needle.size();
+    }
+    return count;
+}
+size_t Occurrences(const std::vector<uint8_t>& bytes, const std::string& needle) {
+    return Occurrences(std::string(bytes.begin(), bytes.end()), needle);
+}
+
 std::optional<CloudIntercept::RpcResult> Dispatch(const char* method, const PB::Writer& request) {
     const auto& bytes = request.Data();
     return Steam760Runtime::Handle(method, 12, 123, PB::Parse(bytes.data(), bytes.size()));
@@ -406,6 +418,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto destination = remote / L"st/12/存档 空格/slot.sav";
         const std::vector<uint8_t> bytes{0, 1, 2, 3, 0xff, 0, 42};
         const auto batch = BeginBatch(name);
+        Check(Steam760Runtime::HasActiveGameBatch(), "beginning a server batch marks it active");
         auto result = Upload(name, bytes, batch);
         Check(result.eresult == 1 && Number(result.body, 1) == 1, "core confirms successful remote file commit");
         Check(!fs::exists(destination), "server batch hides file until completion");
@@ -417,6 +430,29 @@ int wmain(int argc, wchar_t** argv) {
         Check(NotifyComplete(batch), "completion notification sends through existing transport");
         Check(!NotifyComplete(batch), "accepted completion clears local batch state");
         Check(Read(destination) == bytes, "completed batch publishes exact raw save bytes");
+        Check(!Steam760Runtime::HasActiveGameBatch(), "completed batch releases its active marker");
+
+        const auto retryBatch = BeginBatch("retry-commit.sav");
+        const auto traceBeforeRetry =
+            Read(Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt");
+        Control("commit_fail_once.txt", "2");
+        result = Upload("retry-commit.sav", bytes, retryBatch);
+        const auto traceAfterRetry =
+            Read(Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt");
+        Check(result.eresult == 1 && Number(result.body, 1) == 1 &&
+              Occurrences(traceAfterRetry, "Cloud.ClientCommitFileUpload#1\n") -
+                      Occurrences(traceBeforeRetry, "Cloud.ClientCommitFileUpload#1\n") == 2 &&
+              Complete(retryBatch).eresult == 1 &&
+              Read(remote / L"st/12/retry-commit.sav") == bytes,
+              "transient commit failure is retried and publishes the original save");
+
+        const auto duplicateBatch = BeginBatch("duplicate-commit.sav");
+        Control("commit_duplicate_once.txt", "29");
+        result = Upload("duplicate-commit.sav", bytes, duplicateBatch);
+        Check(result.eresult == 1 && Number(result.body, 1) == 1 &&
+              Complete(duplicateBatch).eresult == 1 &&
+              Read(remote / L"st/12/duplicate-commit.sav") == bytes,
+              "duplicate commit acknowledgement is treated as success");
 
         PB::Writer changelist;
         changelist.WriteVarint(1, 12);
@@ -515,12 +551,39 @@ int wmain(int argc, wchar_t** argv) {
         pending.WriteVarint(13, pendingBatch);
         Check(Call(CloudIntercept::RPC_BEGIN_UPLOAD, pending).eresult == 1,
               "upload can remain pending before its local transfer");
+        Check(Steam760Runtime::HasActiveGameBatch(), "pending upload retains its active batch");
         Check(!NotifyComplete(pendingBatch), "pending upload blocks successful completion notification");
         Check(NotifyComplete(pendingBatch, true, 2), "explicit abort notification clears pending upload");
+        Check(!Steam760Runtime::HasActiveGameBatch(), "notification abort releases its active marker");
         const auto afterNotificationAbort = BeginBatch(name);
         Check(Upload(name, bytes, afterNotificationAbort).eresult == 1 &&
               Complete(afterNotificationAbort).eresult == 1,
               "new upload works after notification abort cleanup");
+
+        const auto blockingPending = BeginBatch("blocking-pending.sav");
+        PB::Writer blockingUpload;
+        const auto blockingSha = Sha1(bytes);
+        blockingUpload.WriteVarint(1, 12);
+        blockingUpload.WriteVarint(2, bytes.size());
+        blockingUpload.WriteVarint(3, bytes.size());
+        blockingUpload.WriteBytes(4, blockingSha.data(), blockingSha.size());
+        blockingUpload.WriteVarint(5, SaveTimestamp);
+        blockingUpload.WriteString(6, "blocking-pending.sav");
+        blockingUpload.WriteVarint(13, blockingPending);
+        Check(Call(CloudIntercept::RPC_BEGIN_UPLOAD, blockingUpload).eresult == 1,
+              "blocking completion test starts with a pending upload");
+        const auto traceBeforeBlocking =
+            Read(Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt");
+        Check(Complete(blockingPending).eresult != 1,
+              "server retains ownership of pending blocking completion");
+        const auto traceAfterBlocking =
+            Read(Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt");
+        Check(Occurrences(traceAfterBlocking, "Cloud.CompleteAppUploadBatchBlocking#1\n") >
+                  Occurrences(traceBeforeBlocking, "Cloud.CompleteAppUploadBatchBlocking#1\n"),
+              "blocking completion forwards pending uploads to the server");
+        Check(Complete(blockingPending, CloudIntercept::RPC_COMPLETE_BATCH, 2).eresult == 1 &&
+              !Steam760Runtime::HasActiveGameBatch(),
+              "blocking batch cancellation releases its active marker");
 
         Control("account.txt", "124");
         result = Call(CloudIntercept::RPC_FILE_DOWNLOAD, download);
@@ -535,7 +598,9 @@ int wmain(int argc, wchar_t** argv) {
         Check(!Steam760Runtime::Handle(CloudIntercept::RPC_QUOTA_USAGE, 13, 123,
                     PB::Parse(directBytes.data(), directBytes.size())), "unmanaged applications pass through");
 
+        Steam760Runtime::ActiveGameBatchCount().store(1);
         Steam760Runtime::Shutdown();
+        Check(!Steam760Runtime::HasActiveGameBatch(), "runtime shutdown clears active batch state");
         HttpServer::Stop();
         FreeLibrary(fixture);
         std::printf("Steam760 active runtime passed (%d checks).\n", checks.load());

@@ -2,6 +2,7 @@
 
 #include "cloud_rpc_backend.h"
 
+#include <atomic>
 #include <optional>
 
 // Game-facing RPC adapter. Transfers execute in CloudRedirect and use the
@@ -22,5 +23,16 @@ void FinishCompletion(uint32_t appId, uint32_t accountId,
                       const std::vector<PB::Field>& fields);
 
 void Shutdown();
+
+// A game exit batch can occupy the same account's AppID 760 upload slots.
+// Account metadata such as stats receives EResult TooManyPending until the batch
+// clears, so expose its state for provider-level retries.
+inline std::atomic<int>& ActiveGameBatchCount() {
+    static std::atomic<int> count{0};
+    return count;
+}
+inline bool HasActiveGameBatch() {
+    return ActiveGameBatchCount().load(std::memory_order_acquire) > 0;
+}
 
 } // namespace Steam760Runtime

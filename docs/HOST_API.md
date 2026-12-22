@@ -147,12 +147,16 @@ The DLL's `CloudRedirect_CliMain` exposes the same interface to process hosts:
 
 ```text
 provider-info <provider>
+provider-quota <provider> <absolute-init-path>
 provider-files <provider> <absolute-init-path> <absolute-request-file>
 ```
 
 `provider-info` reports `success`, `provider`, `layout` (`repository` or `files`)
 and `requires_steam_session`. It does not initialize the provider or contact
-Steam. `provider-files` initializes the selected provider using the supplied
+Steam. `provider-quota` is available for the Windows `steam760` provider and
+reports `identity`, `used_bytes`, `used_files`, `max_bytes` and `max_files`.
+It shares the AppID 760 quota with screenshots and other AppID 760 data.
+`provider-files` initializes the selected provider using the supplied
 path. For `steam760`, this is a JSON configuration with the host's absolute
 `steam_path`; for `folder`, it is the storage root.
 
@@ -181,4 +185,7 @@ and restore. Repository-only operations that require manifests, change numbers
 or content-addressed blobs apply only when `layout` is `repository`. A provider
 requiring a Steam session must remain running and signed in during its remote
 operations. For Steam760, a successful non-batch deletion is confirmed by a
-fresh server inventory that no longer includes the filename.
+fresh server inventory that no longer includes the filename. Duplicate delete
+responses are idempotent, transient game upload commits are retried, and
+metadata transfers wait while an active game batch occupies the account's
+upload slots.

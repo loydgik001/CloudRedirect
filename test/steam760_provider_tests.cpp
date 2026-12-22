@@ -1,4 +1,5 @@
 #include "steam760_provider.h"
+#include "steam760_runtime.h"
 #include "stats_store.h"
 #include "json.h"
 
@@ -8,6 +9,7 @@
 
 #include <cstdio>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -75,6 +77,11 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     for (auto& connection : connections) connection.join();
     Check(connectionsOk.load() && !fs::exists(control / L"lifecycle_overlap.txt"),
           "concurrent connections serialize Steam pipe lifecycle calls");
+    Steam760Native::Client quotaClient(Utf8(steam));
+    const auto quota = quotaClient.QueryQuota();
+    Check(quota.usedFiles > 0 && quota.usedBytes > 0 &&
+          quota.maxFiles == 10000 && quota.maxBytes == 20'000'000'000ULL,
+          "Steam provider quota reports server usage and limits");
     const std::string a = R"({"stats":[{"id":9,"value":1,"merge":1}],"achievements":[{"stat_id":9,"bits":1,"unlock_times":[100]}],"playtime":{"per_device":{"PC-A":{"windows":10}}}})";
     const std::string b = R"({"stats":[{"id":9,"value":2,"merge":1}],"achievements":[{"stat_id":9,"bits":2,"unlock_times":[0,200]}],"playtime":{"per_device":{"PC-B":{"windows":20}}}})";
     const std::string path = "123/0/stats.json";
@@ -120,6 +127,22 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     Check(gameFiles.Upload(gamePath, binary.data(), binary.size()) &&
           gameFiles.Download(gamePath, bytes) && bytes == binary,
           "game files actively round trip binary and Unicode paths");
+    {
+        struct ActiveBatchReset {
+            ~ActiveBatchReset() { Steam760Runtime::ActiveGameBatchCount().store(0); }
+        } reset;
+        Steam760Runtime::ActiveGameBatchCount().store(1);
+        Write(control / L"download_fail_once.txt", "10");
+        const auto started = std::chrono::steady_clock::now();
+        Check(gameFiles.Download(gamePath, bytes) && bytes == binary &&
+              std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(150),
+              "provider download waits for an active game batch and retries Busy");
+        Write(control / L"upload_fail_once.txt", "108");
+        const auto uploadStarted = std::chrono::steady_clock::now();
+        Check(gameFiles.Upload(gamePath, binary.data(), binary.size()) &&
+              std::chrono::steady_clock::now() - uploadStarted >= std::chrono::milliseconds(150),
+              "provider upload waits for an active game batch and retries TooManyPending");
+    }
     Check(Read(remote / L"st/12/中文 空格/slot.sav") == std::string(binary.begin(), binary.end()) &&
           !fs::exists(remote / L"cr/123/12"), "file view maps to exact st namespace");
     Check(gameFiles.Upload("123/123/keep.sav", binary.data(), binary.size()) &&
@@ -207,11 +230,12 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     fs::remove(control / L"fail_method.txt");
     Check(gameFiles.List("123/999/").empty() && gameFiles.ListSubfolders("123/999/").empty(),
           "confirmed empty file and folder listings remain successful");
+    Write(control / L"delete_duplicate_once.txt", "29");
     Check(gameFiles.Remove(gamePath) && gameFiles.Remove(gamePath) &&
           gameFiles.CheckExists(gamePath) == ICloudProvider::ExistsStatus::Missing &&
           fs::exists(remote / L"st/123/keep.sav") && fs::exists(remote / L"screenshots/keep.png") &&
           first.Download(path, bytes) && std::string(bytes.begin(), bytes.end()) == merged,
-          "idempotent file deletion preserves neighboring namespaces");
+          "duplicate and repeated file deletion are idempotent and preserve neighboring namespaces");
     Check(originalAppId == Environment(L"SteamAppId") && originalGameId == Environment(L"SteamGameId"),
           "native provider never alters process-wide Steam AppID or GameID");
     gameFiles.Shutdown();

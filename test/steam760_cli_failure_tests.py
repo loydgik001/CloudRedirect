@@ -140,6 +140,15 @@ def main() -> None:
         assert invoke("list-remote-apps", "123", success=True)["apps"] == []
         assert invoke("list-remote-app-ids", "123", success=True)["app_ids"] == []
         assert invoke("scan-all", success=True)["apps"] == []
+        assert invoke("provider-quota", "relative.json", success=False)["error"] == \
+            "init_path must be an absolute local path"
+        missing = invoke("provider-quota", str(root / "missing.json"), success=False)
+        assert "read" in missing["error"].lower() or "file" in missing["error"].lower(), missing
+        invalid_config = root / "invalid-provider.json"
+        invalid_config.write_text("{", encoding="utf-8")
+        invalid = invoke("provider-quota", str(invalid_config), success=False)
+        assert ("initialize" in invalid["error"].lower() or
+                "quota" in invalid["error"].lower()), invalid
         synced = invoke("sync-all-remote-apps", "123", str(root / "sync-data"), success=True)
         assert synced["inventory_complete"] is True and synced["count"] == 0 and \
             synced["synced_apps"] == [], synced

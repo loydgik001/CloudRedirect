@@ -30,6 +30,7 @@
 #include <unordered_set>
 
 #ifdef _WIN32
+#include "steam760_client.h"
 #include <Windows.h>
 #include <Shlobj.h>
 #include <io.h>
@@ -362,6 +363,42 @@ static std::string CmdProviderInfo(const std::string& name) {
         {{"error", JsonString("Unknown provider: " + name)}});
     // Capability inspection never initializes a provider or opens a Steam session.
     return ProviderResponse(name, provider.get(), true);
+}
+
+static std::string CmdProviderQuota(const std::string& name, const std::string& initPath) {
+    auto provider = CreateCloudProvider(name, CloudProviderView::Files);
+    auto fail = [&](const std::string& error) {
+        return ProviderResponse(name, provider.get(), false, {{"error", JsonString(error)}});
+    };
+    if (!provider) return fail("Unknown provider: " + name);
+    if (name != "steam760") return fail("provider-quota is only available for steam760");
+#ifndef _WIN32
+    return fail("provider-quota is only available on Windows");
+#else
+    if (!IsAbsoluteLocalPath(initPath)) return fail("init_path must be an absolute local path");
+    std::vector<uint8_t> bytes;
+    std::string error;
+    if (!ReadBoundedFile(initPath, kProviderRequestLimit, bytes, error)) return fail(error);
+    try {
+        const auto config = Json::Parse(std::string(bytes.begin(), bytes.end()));
+        const auto steamPath = config["steam_path"].str();
+        if (!provider->Init(initPath)) return fail("Failed to initialize provider");
+        Steam760Native::Client client(steamPath);
+        const auto quota = client.QueryQuota();
+        const auto identity = client.AccountId();
+        provider->Shutdown();
+        return ProviderResponse(name, provider.get(), true, {
+            {"identity", JsonString(std::to_string(identity))},
+            {"used_bytes", std::to_string(quota.usedBytes)},
+            {"used_files", std::to_string(quota.usedFiles)},
+            {"max_bytes", std::to_string(quota.maxBytes)},
+            {"max_files", std::to_string(quota.maxFiles)},
+        });
+    } catch (const std::exception& error) {
+        provider->Shutdown();
+        return fail(std::string("Failed to query provider quota: ") + error.what());
+    }
+#endif
 }
 
 static std::string CmdProviderFiles(const std::string& name, const std::string& initPath,
@@ -1660,6 +1697,7 @@ static void PrintUsage() {
     fprintf(stderr, "Usage: CloudRedirect_CliMain(host, --cli, <command>, [args...])\n");
     fprintf(stderr, "\nCommands:\n");
     fprintf(stderr, "  provider-info <provider>                  Inspect file capabilities without initialization\n");
+    fprintf(stderr, "  provider-quota <provider> <init_path>     Read provider storage usage and limit (steam760)\n");
     fprintf(stderr, "  provider-files <provider> <init_path> <request_file>  Manage files using a JSON request and binary payload file\n");
     fprintf(stderr, "  auth-status <provider>                    Check authentication status\n");
     fprintf(stderr, "  list-remote-apps <provider> <account_id>  List apps in cloud (full scan)\n");
@@ -1763,6 +1801,17 @@ int RunCli(int argc, char** argv) try {
                     "provider-files requires <provider> <absolute init_path> <absolute request_file>")}});
         } else {
             result = info ? CmdProviderInfo(argv[3]) : CmdProviderFiles(argv[3], argv[4], argv[5]);
+        }
+    }
+    else if (strcmp(command, "provider-quota") == 0) {
+        if (argc != 5) {
+            const std::string name = argc > 3 ? argv[3] : "";
+            auto provider = CreateCloudProvider(name, CloudProviderView::Files);
+            result = ProviderResponse(name, provider.get(), false, {
+                {"error", JsonString("provider-quota requires <provider> <absolute init_path>")},
+            });
+        } else {
+            result = CmdProviderQuota(argv[3], argv[4]);
         }
     }
     else if (strcmp(command, "auth-status") == 0) {

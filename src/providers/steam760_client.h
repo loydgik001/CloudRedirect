@@ -17,6 +17,13 @@ struct File {
     std::vector<uint8_t> sha;
 };
 
+struct QuotaUsage {
+    uint64_t usedFiles = 0;
+    uint64_t usedBytes = 0;
+    uint64_t maxFiles = 0;
+    uint64_t maxBytes = 0;
+};
+
 class Error : public std::runtime_error {
 public:
     explicit Error(const std::string& message, int32_t result = 2)
@@ -36,6 +43,7 @@ public:
     std::vector<uint8_t> Call(const char* method, const std::vector<uint8_t>& request);
     bool Notify(const char* method, const std::vector<uint8_t>& request);
     bool List(std::vector<File>& files);
+    QuotaUsage QueryQuota();
     bool Read(const std::string& name, std::vector<uint8_t>& bytes,
               File* metadata = nullptr);
     bool Write(const std::string& name, const uint8_t* data, size_t length,
