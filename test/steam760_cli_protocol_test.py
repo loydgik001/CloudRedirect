@@ -24,7 +24,7 @@ def main() -> int:
         path.resolve(strict=True) for path in (options.worker, options.plugin, options.fixture)
     )
     with tempfile.TemporaryDirectory(prefix="CR760 CLI 中文 ") as temporary, ExitStack() as stack:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         steam, remote, cache, uploads = (root / name for name in ("Steam", "remote", "cache", "uploads"))
         for directory in (steam, remote, cache, uploads):
             directory.mkdir()

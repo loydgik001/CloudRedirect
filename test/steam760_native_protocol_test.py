@@ -24,7 +24,7 @@ def main() -> int:
     options = parser.parse_args()
     executable, fixture = (value.resolve(strict=True) for value in (options.executable, options.fixture))
     with tempfile.TemporaryDirectory(prefix="CR760 native 中文 ") as temporary, ExitStack() as stack:
-        root = Path(temporary)
+        root = Path(temporary).resolve()
         steam, remote, uploads, cache, wire = (
             root / name for name in ("Steam 安装目录", "远端文件", "上传暂存", "本地缓存", "HTTP 载荷")
         )
