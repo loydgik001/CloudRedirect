@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cwctype>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -146,6 +147,20 @@ std::wstring Wide(const std::string& text) {
     return wide;
 }
 
+bool IsLoopbackHost(const std::wstring& host) {
+    std::wstring lower;
+    lower.reserve(host.size());
+    for (const auto character : host)
+        lower.push_back(static_cast<wchar_t>(std::towlower(character)));
+    if (lower == L"localhost" || lower == L"localhost." ||
+        lower == L"::1" || lower == L"[::1]")
+        return true;
+    if (!lower.starts_with(L"127.")) return false;
+    return std::all_of(lower.begin() + 4, lower.end(), [](wchar_t character) {
+        return (character >= L'0' && character <= L'9') || character == L'.';
+    });
+}
+
 class InternetHandle final {
 public:
     explicit InternetHandle(HINTERNET value) : value(value) {
@@ -175,7 +190,9 @@ Bytes Transfer(const wchar_t* method, const Message& info, uint32_t hostField,
     const std::wstring hostname(parts.lpszHostName, parts.dwHostNameLength);
     const std::wstring target = std::wstring(parts.lpszUrlPath, parts.dwUrlPathLength) +
         std::wstring(parts.lpszExtraInfo, parts.dwExtraInfoLength);
-    InternetHandle session(WinHttpOpen(L"CloudRedirect/SteamCloud760", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    const auto proxyAccess = IsLoopbackHost(hostname)
+        ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY;
+    InternetHandle session(WinHttpOpen(L"CloudRedirect/SteamCloud760", proxyAccess,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     WinHttpSetTimeouts(session.value, 10000, 15000, 30000, 30000);
     InternetHandle connection(WinHttpConnect(session.value, hostname.c_str(), parts.nPort, 0));
