@@ -217,13 +217,16 @@ Bytes Transfer(const wchar_t* method, const Message& info, uint32_t hostField,
     if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()),
             body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<uint8_t*>(body.data()),
             static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) ||
-        !WinHttpReceiveResponse(request.value, nullptr))
-        throw Error("cloud_http_transfer_failed");
+        !WinHttpReceiveResponse(request.value, nullptr)) {
+        throw Error("cloud_http_transfer_failed_" + std::to_string(GetLastError()));
+    }
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) ||
-        status < 200 || status >= 300)
-        throw Error("cloud_http_status_failed");
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        throw Error("cloud_http_status_query_failed_" + std::to_string(GetLastError()));
+    }
+    if (status < 200 || status >= 300)
+        throw Error("cloud_http_status_failed_" + std::to_string(status));
     Bytes result;
     std::array<uint8_t, 65536> buffer{};
     for (;;) {
