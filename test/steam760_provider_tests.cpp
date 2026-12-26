@@ -110,6 +110,10 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     Check(first.CheckExists(path) == ICloudProvider::ExistsStatus::Exists &&
           first.CheckExists("123/0/absent.json") == ICloudProvider::ExistsStatus::Missing,
           "provider distinguishes absent keys from existing keys");
+    bytes.assign(1, 0xff);
+    Check(first.DownloadWithStatus("123/0/absent.json", bytes) ==
+              ICloudProvider::DownloadStatus::Missing && bytes.empty(),
+          "FileNotFound is reported as a definite missing object");
     std::vector<ICloudProvider::FileInfo> files;
     bool complete = false;
     Check(first.ListChecked("123/0/", files, &complete) && complete && files.size() == 2,

@@ -2045,9 +2045,10 @@ static void MigrateLegacyPlaytimeBins(const std::vector<uint32_t>& appIds,
                 try { tries = std::stoi(s); } catch (...) {}
             }
         }
-        std::string json = pullPt(appId);          // network, off-lock
+        bool definitiveMissing = false;
+        std::string json = pullPt(appId, &definitiveMissing);  // network, off-lock
         if (json.empty()) {
-            if (++tries >= kMaxTries)
+            if (definitiveMissing || ++tries >= kMaxTries)
                 std::ofstream(mk.string(), std::ios::trunc) << "done";  // give up
             else
                 std::ofstream(mk.string(), std::ios::trunc) << tries;   // retry later

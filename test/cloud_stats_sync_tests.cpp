@@ -126,7 +126,10 @@ bool UploadCloudMetadataText(uint32_t account, uint32_t app, const char* name,
 }
 bool DownloadCloudMetadataWithLegacyFallback(uint32_t, uint32_t, const char*, const char*,
                                             Bytes&, bool*) { ++legacyReads; return false; }
-bool DownloadLegacyPlaytimeBlob(uint32_t, uint32_t, Bytes&) { ++legacyReads; return false; }
+MetadataFetch DownloadLegacyPlaytimeBlob(uint32_t, uint32_t, Bytes&) {
+    ++legacyReads;
+    return MetadataFetch::Missing;
+}
 }
 
 int main() {

@@ -613,7 +613,7 @@ void FinishCompletion(uint32_t appId, uint32_t accountId,
 std::optional<RpcResult> Handle(const char* method, uint32_t appId, uint32_t accountId,
                               const std::vector<PB::Field>& fields) {
     const auto context = runtimeContext.load(std::memory_order_acquire);
-    if (!method || appId == 0 || appId == Steam760::kAppId ||
+    if (!context || !method || appId == 0 || appId == Steam760::kAppId ||
         !context->isManagedApp(appId))
         return std::nullopt;
     const auto request = CopyFields(fields).Data();
@@ -645,19 +645,25 @@ std::optional<RpcResult> Handle(const char* method, uint32_t appId, uint32_t acc
     const auto current = generation.load(std::memory_order_acquire);
     // A yielding Steam hook must keep its network thread available while HTTP
     // and UnifiedMessages requests run on this operation's own worker.
-    auto future = std::make_shared<std::future<RpcResult>>(std::async(std::launch::async,
-        [context, name = std::string(name), appId, accountId, request,
-         rewritten = std::move(candidate.body), current, commit = std::move(commit)]() {
-            try {
-                return Run(*context, name, appId, accountId, request, rewritten, current, commit);
-            } catch (const Steam760Native::Error& error) {
-                LOG("[Steam760] Active %s app=%u failed: %s", name.c_str(), appId, error.what());
-                return RpcResult(PB::Writer(), error.result);
-            } catch (const std::exception& error) {
-                LOG("[Steam760] Active %s app=%u failed: %s", name.c_str(), appId, error.what());
-                return RpcResult(PB::Writer(), CloudIntercept::kEResultFail);
-            }
-        }));
+    std::shared_ptr<std::future<RpcResult>> future;
+    try {
+        future = std::make_shared<std::future<RpcResult>>(std::async(std::launch::async,
+            [context, name = std::string(name), appId, accountId, request,
+             rewritten = std::move(candidate.body), current, commit = std::move(commit)]() {
+                try {
+                    return Run(*context, name, appId, accountId, request, rewritten, current, commit);
+                } catch (const Steam760Native::Error& error) {
+                    LOG("[Steam760] Active %s app=%u failed: %s", name.c_str(), appId, error.what());
+                    return RpcResult(PB::Writer(), error.result);
+                } catch (const std::exception& error) {
+                    LOG("[Steam760] Active %s app=%u failed: %s", name.c_str(), appId, error.what());
+                    return RpcResult(PB::Writer(), CloudIntercept::kEResultFail);
+                }
+            }));
+    } catch (const std::exception& error) {
+        LOG("[Steam760] Active %s app=%u worker start failed: %s", method, appId, error.what());
+        return RpcResult(PB::Writer(), CloudIntercept::kEResultFail);
+    }
     CoopYield::PumpUntil([future] {
         return future->wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
     });
@@ -674,6 +680,7 @@ void Shutdown() {
     sharedUploads.clear();
     batches.clear();
     ActiveGameBatchCount().store(0, std::memory_order_release);
+    runtimeContext.store(nullptr, std::memory_order_release);
 }
 
 } // namespace Steam760Runtime

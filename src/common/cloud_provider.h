@@ -53,6 +53,14 @@ public:
     virtual bool Download(const std::string& path,
                           std::vector<uint8_t>& outData) = 0;
 
+    // Providers that can distinguish a definite miss from a transient failure
+    // override this to let metadata migration stop probing absent legacy paths.
+    enum class DownloadStatus { Ok, Missing, Error };
+    virtual DownloadStatus DownloadWithStatus(const std::string& path,
+                                              std::vector<uint8_t>& outData) {
+        return Download(path, outData) ? DownloadStatus::Ok : DownloadStatus::Error;
+    }
+
     virtual bool Remove(const std::string& path) = 0;
 
     virtual ExistsStatus CheckExists(const std::string& path) = 0;

@@ -106,8 +106,9 @@ MetadataFetch FetchCloudMetadataStatus(uint32_t accountId, uint32_t appId,
     const char* canonicalName, std::vector<uint8_t>& outData,
     bool forceRefresh = false);
 // Download the first-format per-app playtime blob (account-scope
-// <acct>/0/blobs/Playtime/<appId>.bin). False if absent/unavailable. Migration-only.
-bool DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
+// <acct>/0/blobs/Playtime/<appId>.bin). Missing means the provider confirmed
+// the path is absent; Error remains retryable. Migration-only.
+MetadataFetch DownloadLegacyPlaytimeBlob(uint32_t accountId, uint32_t appId,
     std::vector<uint8_t>& outData);
 bool UploadCloudMetadataText(uint32_t accountId, uint32_t appId,
     const char* name, const std::string& content);

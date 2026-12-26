@@ -17,7 +17,7 @@ preserved. This fork's release repository is `LoyDgIk/CloudRedirect` on Gitee.
 
 ## Releases
 
-Version **2.6.17** plugin packages contain only:
+Version **2.7.2** plugin packages contain only:
 
 - `cloud_redirect.dll`
 - `cloud_redirect.dll.sha256`
@@ -167,4 +167,4 @@ routing, active game transfers, provider operations and the host CLI.
 Linux core sources remain available for native integration. Desktop packaging
 and a standalone Linux launcher are not maintained by this fork.
 
-See [v2.6.17 release notes](docs/releases/v2.6.17.md).
+See [v2.7.2 release notes](docs/releases/v2.7.2.md).

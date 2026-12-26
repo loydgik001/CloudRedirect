@@ -83,7 +83,8 @@ using CloudPullAllFn = std::function<bool(uint32_t accountId,
 using CloudPushAllFn = std::function<bool(uint32_t accountId, const CloudStats& all,
     const std::unordered_set<uint32_t>& resetApps)>;
 using CloudPullLegacyFn = std::function<std::string(uint32_t appId)>;
-using CloudPullLegacyPlaytimeFn = std::function<std::string(uint32_t appId)>;
+using CloudPullLegacyPlaytimeFn =
+    std::function<std::string(uint32_t appId, bool* outDefinitiveMissing)>;
 void SetCloudProvider(CloudPullAllFn pullAll, CloudPushAllFn pushAll,
     CloudPullLegacyFn pullLegacy = nullptr,
     CloudPullLegacyPlaytimeFn pullLegacyPlaytime = nullptr);

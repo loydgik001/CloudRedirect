@@ -5146,6 +5146,8 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
         LOG("[NS] No config.json at %s -- local-only mode", configPath.c_str());
     }
 
+    const bool legacyCloudStatsPossible =
+        !provider || std::string(provider->Name()) != "Steam Cloud 760";
     CloudStorage::Init(cloudRoot, std::move(provider),
         [](const std::string& message) {
             if (g_notifyCallback) {
@@ -5156,7 +5158,7 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
     g_startupMetadataScheduled.store(false);
 
     // Native stats / playtime store (cloud-backed). Must come after CloudStorage.
-    CloudStatsSync::Install();
+    CloudStatsSync::Install(legacyCloudStatsPossible);
     // Restrict all playtime/stats tracking to namespace/lua apps only -- real
     // owned games must never have their playtime recorded or synced.
     StatsHandlers::SetNamespacePredicate([](uint32_t appId) { return IsNamespaceApp(appId); });

@@ -157,8 +157,13 @@ bool Push(uint32_t account, const Snapshot& snapshot, const std::unordered_set<u
     return succeeded;
 }
 
-void Install() {
-    StatsStore::SetCloudProvider(Pull, Push,
+void Install(bool includeLegacy) {
+    if (!includeLegacy) {
+        StatsStore::SetCloudProvider(Pull, Push);
+        return;
+    }
+    StatsStore::SetCloudProvider(
+        Pull, Push,
         [](uint32_t app) -> std::string {
             CloudStorage::InflightSyncScope scope;
             const auto account = StatsStore::GetDiskAccountId();
@@ -168,12 +173,17 @@ void Install() {
                     account, app, "stats.json", nullptr, bytes)) return {};
             return {bytes.begin(), bytes.end()};
         },
-        [](uint32_t app) -> std::string {
+        [](uint32_t app, bool* definitiveMissing) -> std::string {
+            if (definitiveMissing) *definitiveMissing = false;
             CloudStorage::InflightSyncScope scope;
             const auto account = StatsStore::GetDiskAccountId();
             if (!scope.entered || !account) return {};
             std::vector<uint8_t> bytes;
-            if (!CloudStorage::DownloadLegacyPlaytimeBlob(account, app, bytes)) return {};
+            const auto fetched =
+                CloudStorage::DownloadLegacyPlaytimeBlob(account, app, bytes);
+            if (definitiveMissing)
+                *definitiveMissing = fetched == Fetch::Missing;
+            if (fetched != Fetch::Ok || bytes.empty()) return {};
             return {bytes.begin(), bytes.end()};
         });
 }

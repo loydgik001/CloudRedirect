@@ -601,6 +601,9 @@ int wmain(int argc, wchar_t** argv) {
         Steam760Runtime::ActiveGameBatchCount().store(1);
         Steam760Runtime::Shutdown();
         Check(!Steam760Runtime::HasActiveGameBatch(), "runtime shutdown clears active batch state");
+        Check(!Steam760Runtime::Handle(CloudIntercept::RPC_QUOTA_USAGE, 12, 123,
+                    PB::Parse(directBytes.data(), directBytes.size())),
+              "shutdown leaves Steam 760 requests to pass through");
         HttpServer::Stop();
         FreeLibrary(fixture);
         std::printf("Steam760 active runtime passed (%d checks).\n", checks.load());
