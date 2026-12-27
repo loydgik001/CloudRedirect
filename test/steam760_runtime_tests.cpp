@@ -339,6 +339,48 @@ void CancelDuringCommitKeepsNewUpload() {
     Check(Read(Environment(L"FL_CLOUD760_STORAGE_ROOT") / L"st/12/cancel-race.sav") == newBytes,
           "new upload publishes its own payload after the cancelled commit returns");
 }
+
+void BlockingCompletionWaitsForFailedCommit() {
+    const std::string name = "blocking-failed-commit.sav";
+    const std::vector<uint8_t> bytes{4, 5, 6};
+    const auto batch = BeginBatch(name);
+    const auto commit = StageUpload(name, bytes, batch);
+    std::future<CloudIntercept::RpcResult> committing, completing;
+    struct ReleaseResponse {
+        ~ReleaseResponse() {
+            Control("hold_commit_response.txt", "");
+            Control("commit_response_waiting.txt", "");
+            Control("commit_fail_once.txt", "");
+        }
+    } release;
+    Control("hold_commit_response.txt", "1");
+    Control("commit_fail_once.txt", "5");
+    committing = std::async(std::launch::async, [&] {
+        return Call(CloudIntercept::RPC_COMMIT_UPLOAD, commit);
+    });
+    const auto control = Environment(L"FL_CLOUD760_CONTROL_ROOT");
+    const auto waiting = control / L"commit_response_waiting.txt";
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!fs::exists(waiting) && std::chrono::steady_clock::now() < deadline) Sleep(1);
+    Check(fs::exists(waiting), "failed commit is still awaiting its native response");
+    const auto before = Read(control / L"trace.txt");
+    completing = std::async(std::launch::async, [&] { return Complete(batch); });
+    const auto early = completing.wait_for(std::chrono::milliseconds(200));
+    const auto during = Read(control / L"trace.txt");
+    Control("hold_commit_response.txt", "");
+    Check(early == std::future_status::timeout &&
+          Occurrences(during, "Cloud.CompleteAppUploadBatchBlocking#1\n") ==
+              Occurrences(before, "Cloud.CompleteAppUploadBatchBlocking#1\n"),
+          "blocking completion must settle local commits before sending a successful server barrier");
+    Check(committing.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+          committing.get().eresult != 1,
+          "a failed remote file commit reaches the game");
+    Check(completing.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+          completing.get().eresult != 1,
+          "a file failure unblocks batch completion with an explicit error");
+    Complete(batch, CloudIntercept::RPC_COMPLETE_BATCH, 2);
+    Check(!Steam760Runtime::HasActiveGameBatch(), "failed completion can release its batch slots");
+}
 } // namespace
 
 namespace CloudStorage {
@@ -454,6 +496,21 @@ int wmain(int argc, wchar_t** argv) {
               Read(remote / L"st/12/duplicate-commit.sav") == bytes,
               "duplicate commit acknowledgement is treated as success");
 
+        const auto repeatedCommitBatch = BeginBatch("same-commit-retry.sav");
+        const auto repeatedCommit = StageUpload("same-commit-retry.sav", bytes, repeatedCommitBatch);
+        Control("commit_fail_once.txt", "5");
+        Check(Call(CloudIntercept::RPC_COMMIT_UPLOAD, repeatedCommit).eresult == 5 &&
+              !fs::exists(remote / L"st/12/same-commit-retry.sav"),
+              "failed private commit leaves its payload unpublished");
+        const auto retriedCommit = Dispatch(CloudIntercept::RPC_COMMIT_UPLOAD, repeatedCommit);
+        Check(retriedCommit.has_value() && retriedCommit->eresult == 1 &&
+              Number(retriedCommit->body, 1) == 1,
+              "retrying the same commit without another begin retains private routing and payload");
+        Check(Complete(repeatedCommitBatch).eresult == 1 &&
+              Read(remote / L"st/12/same-commit-retry.sav") == bytes &&
+              !Steam760Runtime::HasActiveGameBatch(),
+              "successful commit retry clears the batch failure and publishes the original payload");
+
         PB::Writer changelist;
         changelist.WriteVarint(1, 12);
         changelist.WriteVarint(2, 0);
@@ -560,30 +617,7 @@ int wmain(int argc, wchar_t** argv) {
               Complete(afterNotificationAbort).eresult == 1,
               "new upload works after notification abort cleanup");
 
-        const auto blockingPending = BeginBatch("blocking-pending.sav");
-        PB::Writer blockingUpload;
-        const auto blockingSha = Sha1(bytes);
-        blockingUpload.WriteVarint(1, 12);
-        blockingUpload.WriteVarint(2, bytes.size());
-        blockingUpload.WriteVarint(3, bytes.size());
-        blockingUpload.WriteBytes(4, blockingSha.data(), blockingSha.size());
-        blockingUpload.WriteVarint(5, SaveTimestamp);
-        blockingUpload.WriteString(6, "blocking-pending.sav");
-        blockingUpload.WriteVarint(13, blockingPending);
-        Check(Call(CloudIntercept::RPC_BEGIN_UPLOAD, blockingUpload).eresult == 1,
-              "blocking completion test starts with a pending upload");
-        const auto traceBeforeBlocking =
-            Read(Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt");
-        Check(Complete(blockingPending).eresult != 1,
-              "server retains ownership of pending blocking completion");
-        const auto traceAfterBlocking =
-            Read(Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt");
-        Check(Occurrences(traceAfterBlocking, "Cloud.CompleteAppUploadBatchBlocking#1\n") >
-                  Occurrences(traceBeforeBlocking, "Cloud.CompleteAppUploadBatchBlocking#1\n"),
-              "blocking completion forwards pending uploads to the server");
-        Check(Complete(blockingPending, CloudIntercept::RPC_COMPLETE_BATCH, 2).eresult == 1 &&
-              !Steam760Runtime::HasActiveGameBatch(),
-              "blocking batch cancellation releases its active marker");
+        BlockingCompletionWaitsForFailedCommit();
 
         Control("account.txt", "124");
         result = Call(CloudIntercept::RPC_FILE_DOWNLOAD, download);

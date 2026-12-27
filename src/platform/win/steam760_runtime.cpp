@@ -57,6 +57,7 @@ struct PendingUpload {
 struct UploadBatch {
     uint64_t id = 0;
     std::set<std::string> failures;
+    std::set<std::string> pendingFiles;
 };
 
 struct UploadCommit {
@@ -295,32 +296,35 @@ void RecordFileOutcome(const AppKey& key, uint64_t id, const std::string& name, 
     std::lock_guard lock(stateMutex);
     const auto found = batches.find(key);
     if (found == batches.end() || found->second.id != id) return;
-    if (succeeded) found->second.failures.erase(name);
-    else found->second.failures.insert(name);
+    if (succeeded) {
+        found->second.failures.erase(name);
+        found->second.pendingFiles.erase(name);
+    } else found->second.failures.insert(name);
 }
 
-void ValidateBatchCompletion(const AppKey& key, const std::vector<PB::Field>& fields,
+bool ValidateBatchCompletion(const AppKey& key, const std::vector<PB::Field>& fields,
                              bool requireUploadsSettled = true) {
     const auto requested = Number(fields, 2);
     std::lock_guard lock(stateMutex);
     const auto found = batches.find(key);
     if (!requested || found == batches.end() || found->second.id != requested)
         throw Steam760Native::Error("steam760_batch_mismatch", 8);
-    if (Number(fields, 3, 1) != 1) return;
+    if (Number(fields, 3, 1) != 1) return true;
     const auto inBatch = [&](const FileKey& file, const UploadState& state) {
         return std::get<0>(file) == key.first && std::get<1>(file) == key.second &&
                state.batchId == requested;
     };
-    size_t pending = 0;
+    auto pending = found->second.pendingFiles;
     for (const auto& entry : uploads)
-        if (inBatch(entry.first, entry.second.state)) ++pending;
+        if (inBatch(entry.first, entry.second.state)) pending.insert(std::get<2>(entry.first));
     for (const auto& entry : httpUploads)
-        if (inBatch(entry.first, entry.second)) ++pending;
-    if (!found->second.failures.empty() || (requireUploadsSettled && pending)) {
+        if (inBatch(entry.first, entry.second)) pending.insert(std::get<2>(entry.first));
+    if (!found->second.failures.empty() || (requireUploadsSettled && !pending.empty())) {
         LOG("[Steam760] Batch completion app=%u batch=%llu rejected: %zu failed file(s), %zu pending upload(s)",
-            key.second, requested, found->second.failures.size(), pending);
+            key.second, requested, found->second.failures.size(), pending.size());
         throw Steam760Native::Error("cloud_batch_incomplete");
     }
+    return pending.empty();
 }
 
 void FinishBatch(const AppKey& key, uint64_t batchId) {
@@ -364,10 +368,18 @@ RpcResult BeginUpload(uint32_t account, uint32_t appId,
     if (!port) throw Steam760Native::Error("cloud_http_server_unavailable");
     const FileKey key{account, appId, name};
     const auto id = ++sequence;
-    std::lock_guard lock(stateMutex);
+    std::unique_lock lock(stateMutex);
     CheckGeneration(current);
     const auto batch = BatchIdLocked({account, appId}, Number(fields, 13));
-    if (uploads.contains(key)) throw Steam760Native::Error("cloud_upload_in_progress", 10);
+    const auto previous = uploads.find(key);
+    std::string previousTransfer;
+    if (previous != uploads.end()) {
+        const auto active = batches.find({account, appId});
+        const bool failed = active != batches.end() && active->second.failures.contains(name);
+        if (previous->second.state.committing || (previous->second.state.batchId == batch && !failed))
+            throw Steam760Native::Error("cloud_upload_in_progress", 10);
+        previousTransfer = previous->second.transferHandle;
+    }
     const auto transfer = HttpServer::PrepareUpload(wireSize != rawSize);
     if (!transfer) throw Steam760Native::Error("cloud_http_server_unavailable");
     struct Reservation {
@@ -385,10 +397,12 @@ RpcResult BeginUpload(uint32_t account, uint32_t appId,
     PB::Writer response;
     response.WriteVarint(1, 0);
     response.WriteSubmessage(2, block);
-    uploads.emplace(key, PendingUpload{{id, sha, batch}, transfer->handle, rawSize, timestamp,
-                                       static_cast<uint32_t>(platforms)});
+    uploads.insert_or_assign(key, PendingUpload{{id, sha, batch}, transfer->handle, rawSize,
+                                               timestamp, static_cast<uint32_t>(platforms)});
     ForgetSharedUpload(key, false, sha);
     reservation.retained = true;
+    lock.unlock();
+    if (!previousTransfer.empty()) HttpServer::ReleaseTransfer(previousTransfer);
     return response;
 }
 
@@ -406,7 +420,16 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
     struct Cleanup {
         const UploadCommit& commit;
         const std::string& transferHandle;
+        bool retain = false;
         ~Cleanup() {
+            if (retain) {
+                std::lock_guard lock(stateMutex);
+                const auto found = uploads.find(commit.key);
+                if (found != uploads.end() && found->second.state.id == commit.id) {
+                    found->second.state.committing = false;
+                    return;
+                }
+            }
             HttpServer::ReleaseTransfer(transferHandle);
             std::lock_guard lock(stateMutex);
             const auto found = uploads.find(commit.key);
@@ -422,8 +445,12 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
         if (bytes.size() != pending.rawSize || Sha1(bytes) != pending.state.sha)
             throw Steam760Native::Error("cloud_upload_verification_failed");
         CheckGeneration(current);
+        // Steam may retry only the commit. Keep its verified payload and route
+        // until that commit succeeds, a new begin replaces it, or the batch ends.
+        cleanup.retain = true;
         committed = client.WriteGame(NativeName(appId, name), bytes, pending.timestamp,
                                      pending.platforms, pending.state.batchId);
+        cleanup.retain = !committed;
     } catch (const Steam760Native::Error& error) {
         LOG("[Steam760] Upload failed app=%u file=%s batch=%llu: %s (eresult=%d)",
             appId, name.c_str(), static_cast<unsigned long long>(pending.state.batchId),
@@ -435,6 +462,8 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
         throw;
     }
     RecordFileOutcome({account, appId}, pending.state.batchId, name, committed);
+    LOG("[Steam760] File commit app=%u batch=%llu succeeded=%d", appId,
+        static_cast<unsigned long long>(pending.state.batchId), committed ? 1 : 0);
     PB::Writer response;
     response.WriteVarint(1, committed);
     return response;
@@ -559,11 +588,21 @@ RpcResult Run(const CloudRpc::Context& context, const std::string& method,
     const bool beginBatch = method == CloudIntercept::RPC_BEGIN_BATCH;
     const bool completeBatch = method == CloudIntercept::RPC_COMPLETE_BATCH ||
                                method == "Cloud.CompleteAppUploadBatch#1";
-    // CompleteAppUploadBatchBlocking is a wait-for-uploads barrier: Steam sends
-    // it while transfers are still in flight. Only the non-blocking completion
-    // notification requires locally settled uploads.
-    if (completeBatch)
-        ValidateBatchCompletion(key, fields, method != CloudIntercept::RPC_COMPLETE_BATCH);
+    if (completeBatch) {
+        LOG("[Steam760] Batch completion app=%u batch=%llu: settling local uploads", appId,
+            static_cast<unsigned long long>(Number(fields, 2)));
+        if (method == CloudIntercept::RPC_COMPLETE_BATCH) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (!ValidateBatchCompletion(key, fields, false)) {
+                CheckGeneration(current);
+                if (std::chrono::steady_clock::now() >= deadline)
+                    throw Steam760Native::Error("cloud_batch_upload_timeout");
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        } else ValidateBatchCompletion(key, fields);
+        LOG("[Steam760] Batch completion app=%u batch=%llu: sending server request", appId,
+            static_cast<unsigned long long>(Number(fields, 2)));
+    }
     if (method == CloudIntercept::RPC_EXIT_SYNC || method == CloudIntercept::RPC_CONFLICT ||
         method == CloudIntercept::RPC_TRANSFER_REPORT) {
         if (!client.Notify(method.c_str(), rewritten))
@@ -581,8 +620,19 @@ RpcResult Run(const CloudRpc::Context& context, const std::string& method,
         CheckGeneration(current);
         if (!batches.contains(key))
             ActiveGameBatchCount().fetch_add(1, std::memory_order_acq_rel);
-        batches[key] = UploadBatch{id, {}};
-    } else if (completeBatch) FinishBatch(key, Number(fields, 2));
+        UploadBatch batch{id, {}, {}};
+        for (const auto& field : fields) {
+            if (field.fieldNum == 3 || field.fieldNum == 4)
+                batch.pendingFiles.emplace(reinterpret_cast<const char*>(field.data), field.dataLen);
+        }
+        LOG("[Steam760] Batch started app=%u batch=%llu files=%zu", appId,
+            static_cast<unsigned long long>(id), batch.pendingFiles.size());
+        batches[key] = std::move(batch);
+    } else if (completeBatch) {
+        FinishBatch(key, Number(fields, 2));
+        LOG("[Steam760] Batch completed app=%u batch=%llu", appId,
+            static_cast<unsigned long long>(Number(fields, 2)));
+    }
     return RestoreResponse(method, appId, response);
 }
 

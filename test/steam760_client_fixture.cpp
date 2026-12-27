@@ -231,12 +231,15 @@ uint64_t SendMethod(void*, const char* method, const void* input,
         ? 2U : 1U;
     const auto failOnce = name == "Cloud.ClientCommitFileUpload#1"
         ? ConsumeError("commit_fail_once.txt")
+        : name == "Cloud.CommitHTTPUpload#1"
+            ? ConsumeError(GetNumber(request, 1) ? "http_commit_fail_once.txt" : "http_abort_fail_once.txt")
         : name == "Cloud.ClientFileDownload#1"
             ? ConsumeError("download_fail_once.txt")
             : name == "Cloud.BeginHTTPUpload#1"
                 ? ConsumeError("upload_fail_once.txt") : 0;
     const auto duplicateCommit = name == "Cloud.ClientCommitFileUpload#1"
-        ? ConsumeError("commit_duplicate_once.txt") : 0;
+        ? ConsumeError("commit_duplicate_once.txt")
+        : name == "Cloud.CommitHTTPUpload#1" ? ConsumeError("http_commit_duplicate_once.txt") : 0;
     const auto duplicateDelete = name == "Cloud.Delete#1" && GetNumber(request, 3) == 0
         ? ConsumeError("delete_duplicate_once.txt") : 0;
     if (GetNumber(request, appField) != 760) {

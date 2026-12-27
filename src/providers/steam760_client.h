@@ -26,9 +26,10 @@ struct QuotaUsage {
 
 class Error : public std::runtime_error {
 public:
-    explicit Error(const std::string& message, int32_t result = 2)
-        : std::runtime_error(message), result(result) {}
+    explicit Error(const std::string& message, int32_t result = 2, bool retryable = false)
+        : std::runtime_error(message), result(result), retryable(retryable) {}
     int32_t result;
+    bool retryable;
 };
 
 // Every instance owns its Steam pipe. AppID 760 is explicit in Cloud messages.

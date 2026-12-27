@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -30,6 +31,12 @@ std::string Utf8(const fs::path& path) {
 std::string Read(const fs::path& path) {
     std::ifstream input(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(input), {}};
+}
+size_t Count(const std::string& text, std::string_view value) {
+    size_t count = 0;
+    for (size_t offset = 0; (offset = text.find(value, offset)) != text.npos; offset += value.size())
+        ++count;
+    return count;
 }
 void Write(const fs::path& path, const std::string& data) {
     fs::create_directories(path.parent_path());
@@ -87,6 +94,20 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     const std::string path = "123/0/stats.json";
     Check(first.Upload(path, reinterpret_cast<const uint8_t*>(a.data()), a.size()),
           "first device actively publishes metadata");
+    Write(control / L"upload_fail_once.txt", "29");
+    Check(first.Upload(path, reinterpret_cast<const uint8_t*>(a.data()), a.size()),
+          "duplicate HTTP begin succeeds only after verifying the existing remote metadata");
+    Write(control / L"upload_fail_once.txt", "29");
+    Check(!first.Upload(path, reinterpret_cast<const uint8_t*>(b.data()), b.size()) &&
+          Read(remote / L"cr/123/0/stats.json") == a,
+          "duplicate HTTP begin cannot confirm different remote metadata");
+    Write(control / L"http_commit_duplicate_once.txt", "29");
+    Check(first.Upload(path, reinterpret_cast<const uint8_t*>(a.data()), a.size()),
+          "duplicate HTTP commit confirms the exact bytes already published by the server");
+    Write(control / L"http_commit_fail_once.txt", "29");
+    Check(!first.Upload(path, reinterpret_cast<const uint8_t*>(b.data()), b.size()) &&
+          Read(remote / L"cr/123/0/stats.json") == a,
+          "duplicate HTTP commit without publication cannot report upload success");
     std::vector<uint8_t> bytes;
     Check(second.Download(path, bytes) && std::string(bytes.begin(), bytes.end()) == a,
           "second independent connection reads the server metadata");
@@ -131,6 +152,29 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     Check(gameFiles.Upload(gamePath, binary.data(), binary.size()) &&
           gameFiles.Download(gamePath, bytes) && bytes == binary,
           "game files actively round trip binary and Unicode paths");
+    const auto downloadCalls = [&] {
+        return Count(Read(control / L"trace.txt"), "Cloud.ClientFileDownload#1\n");
+    };
+    for (const auto* failure : {L"http_get_status_once.txt", L"http_get_disconnect_once.txt"}) {
+        const auto before = downloadCalls();
+        Write(control / failure, std::wstring_view(failure) == L"http_get_status_once.txt" ? "503" : "1");
+        Check(gameFiles.Download(gamePath, bytes) && bytes == binary && downloadCalls() == before + 2,
+              "temporary HTTP failure renews the download ticket and returns only verified bytes");
+    }
+    for (const auto code : {403, 503}) {
+        const auto before = downloadCalls();
+        Write(control / L"http_get_status.txt", std::to_string(code));
+        bytes.assign(1, 0xff);
+        Check(!gameFiles.Download(gamePath, bytes) && bytes.empty() &&
+              downloadCalls() == before + (code == 503 ? 3 : 1),
+              "permanent HTTP failure stays bounded and never exposes a partial download");
+        fs::remove(control / L"http_get_status.txt");
+    }
+    Write(control / L"download_fail_once.txt", "29");
+    const auto beforeDuplicateDownload = downloadCalls();
+    Check(!gameFiles.Download(gamePath, bytes) && bytes.empty() &&
+          downloadCalls() == beforeDuplicateDownload + 1,
+          "DuplicateRequest on a download is not a successful or retryable file response");
     {
         struct ActiveBatchReset {
             ~ActiveBatchReset() { Steam760Runtime::ActiveGameBatchCount().store(0); }
@@ -216,9 +260,22 @@ void Run(const fs::path& fixture, const fs::path& steam) {
     Write(control / L"http_put_status.txt", "503");
     Check(!gameFiles.Upload(gamePath, large.data(), 1) && Read(remote / L"st/12/中文 空格/slot.sav") == original,
           "failed HTTP PUT leaves committed remote bytes intact");
+    Write(control / L"http_abort_fail_once.txt", "29");
+    bool transferErrorPreserved = false;
+    try {
+        Steam760Native::Client client(Utf8(steam));
+        client.Write("st/12/中文 空格/slot.sav", large.data(), 1);
+    } catch (const Steam760Native::Error& error) {
+        transferErrorPreserved = std::string(error.what()).find("cloud_http_status_failed") == 0 &&
+            std::string(error.what()).find("503") != std::string::npos;
+    }
+    Check(transferErrorPreserved && Read(remote / L"st/12/中文 空格/slot.sav") == original,
+          "abort failure preserves the original HTTP status without reporting an upload success");
     fs::remove(control / L"http_put_status.txt");
     Write(control / L"bad_hash.txt", "1");
-    Check(!gameFiles.Download(gamePath, bytes) && bytes.empty(), "download hash mismatch cannot expose corrupt bytes");
+    const auto beforeInvalidHash = downloadCalls();
+    Check(!gameFiles.Download(gamePath, bytes) && bytes.empty() && downloadCalls() == beforeInvalidHash + 1,
+          "download hash mismatch is not retried and cannot expose corrupt bytes");
     fs::remove(control / L"bad_hash.txt");
     Write(control / L"fail_method.txt", "Cloud.GetAppFileChangelist#1");
     complete = true;

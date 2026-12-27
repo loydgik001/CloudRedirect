@@ -146,10 +146,18 @@ std::wstring Wide(const std::string& text) {
     return wide;
 }
 
+[[noreturn]] void HttpFailure(const char* operation) {
+    const auto code = GetLastError();
+    const bool retryable = code == ERROR_WINHTTP_TIMEOUT ||
+        code == ERROR_WINHTTP_CANNOT_CONNECT || code == ERROR_WINHTTP_CONNECTION_ERROR ||
+        code == ERROR_WINHTTP_RESEND_REQUEST;
+    throw Error(std::string(operation) + " (WinHTTP " + std::to_string(code) + ")", 2, retryable);
+}
+
 class InternetHandle final {
 public:
     explicit InternetHandle(HINTERNET value) : value(value) {
-        if (!value) throw Error("cloud_http_open_failed");
+        if (!value) HttpFailure("cloud_http_open_failed");
     }
     ~InternetHandle() { WinHttpCloseHandle(value); }
     InternetHandle(const InternetHandle&) = delete;
@@ -177,14 +185,15 @@ Bytes Transfer(const wchar_t* method, const Message& info, uint32_t hostField,
         std::wstring(parts.lpszExtraInfo, parts.dwExtraInfoLength);
     InternetHandle session(WinHttpOpen(L"CloudRedirect/SteamCloud760", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
-    WinHttpSetTimeouts(session.value, 10000, 15000, 30000, 30000);
+    if (!WinHttpSetTimeouts(session.value, 10000, 15000, 30000, 30000))
+        HttpFailure("cloud_http_options_failed");
     InternetHandle connection(WinHttpConnect(session.value, hostname.c_str(), parts.nPort, 0));
     InternetHandle request(WinHttpOpenRequest(connection.value, method, target.c_str(), nullptr,
         WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
         parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
-    const DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY,
-        const_cast<DWORD*>(&redirects), sizeof(redirects));
+    DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)))
+        HttpFailure("cloud_http_options_failed");
     std::wstring headers;
     for (const auto& field : info.fields) {
         if (field.number != headersField) continue;
@@ -201,18 +210,22 @@ Bytes Transfer(const wchar_t* method, const Message& info, uint32_t hostField,
             body.empty() ? WINHTTP_NO_REQUEST_DATA : const_cast<uint8_t*>(body.data()),
             static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) ||
         !WinHttpReceiveResponse(request.value, nullptr))
-        throw Error("cloud_http_transfer_failed");
+        HttpFailure("cloud_http_transfer_failed");
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX) ||
-        status < 200 || status >= 300)
-        throw Error("cloud_http_status_failed");
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
+        HttpFailure("cloud_http_status_failed");
+    if (status < 200 || status >= 300) {
+        const bool retryable = status == 408 || status == 429 || status == 500 ||
+            status == 502 || status == 503 || status == 504;
+        throw Error("cloud_http_status_failed (HTTP " + std::to_string(status) + ")", 2, retryable);
+    }
     Bytes result;
     std::array<uint8_t, 65536> buffer{};
     for (;;) {
         DWORD count = 0;
         if (!WinHttpReadData(request.value, buffer.data(), static_cast<DWORD>(buffer.size()), &count))
-            throw Error("cloud_http_read_failed");
+            HttpFailure("cloud_http_read_failed");
         if (!count) break;
         if (result.size() + count > MaxStorageBytes)
             throw Error("cloud_file_too_large");
@@ -419,26 +432,35 @@ QuotaUsage Client::QueryQuota() {
 }
 
 bool Client::Read(const std::string& name, Bytes& bytes, File* metadata) {
-    auto request = AppRequest();
-    request.Text(2, name);
-    const Message response(Call("Cloud.ClientFileDownload#1", request.Encode()));
-    if (response.Number(1) != AppId || response.Number(6))
-        throw Error("invalid_cloud_download");
-    if (response.Number(11)) throw Error("unsupported_cloud_encryption");
-    const auto size = response.Number(3);
-    const auto wireSize = response.Number(2);
-    if (size > MaxStorageBytes || wireSize > MaxStorageBytes)
-        throw Error("cloud_file_too_large");
-    auto downloaded = Transfer(L"GET", response, 7, 8, 9, 10);
-    if (downloaded.size() != wireSize)
-        throw Error("cloud_download_verification_failed");
-    if (size != wireSize)
-        downloaded = DecompressCloudFile(downloaded, static_cast<size_t>(size));
-    if (downloaded.size() != size || response.Data(4) != Sha1(downloaded))
-        throw Error("cloud_download_verification_failed");
-    bytes = std::move(downloaded);
-    if (metadata) *metadata = {name, size, response.Number(5), response.Data(4)};
-    return true;
+    for (int attempt = 0;; ++attempt) {
+        try {
+            // A retry renews the signed URL and starts from byte zero.
+            auto request = AppRequest();
+            request.Text(2, name);
+            const Message response(Call("Cloud.ClientFileDownload#1", request.Encode()));
+            if (response.Number(1) != AppId || response.Number(6))
+                throw Error("invalid_cloud_download");
+            if (response.Number(11)) throw Error("unsupported_cloud_encryption");
+            const auto size = response.Number(3);
+            const auto wireSize = response.Number(2);
+            if (size > MaxStorageBytes || wireSize > MaxStorageBytes)
+                throw Error("cloud_file_too_large");
+            auto downloaded = Transfer(L"GET", response, 7, 8, 9, 10);
+            if (downloaded.size() != wireSize)
+                throw Error("cloud_download_verification_failed", 2, downloaded.size() < wireSize);
+            if (size != wireSize)
+                downloaded = DecompressCloudFile(downloaded, static_cast<size_t>(size));
+            if (downloaded.size() != size || response.Data(4) != Sha1(downloaded))
+                throw Error("cloud_download_verification_failed");
+            bytes = std::move(downloaded);
+            if (metadata) *metadata = {name, size, response.Number(5), response.Data(4)};
+            return true;
+        } catch (const Error& error) {
+            if (!error.retryable || attempt == 2) throw;
+            CoopYield::YieldNow();
+            std::this_thread::sleep_for(std::chrono::milliseconds(250 * (attempt + 1)));
+        }
+    }
 }
 
 bool Client::Write(const std::string& name, const uint8_t* data, size_t length, uint64_t batchId) {
@@ -446,13 +468,26 @@ bool Client::Write(const std::string& name, const uint8_t* data, size_t length, 
     Bytes bytes;
     if (length) bytes.assign(data, data + length);
     const auto digest = Hex(Sha1(bytes));
+    const auto verify = [&] {
+        Bytes verified;
+        Read(name, verified);
+        if (verified != bytes) throw Error("cloud_upload_verification_failed");
+        return true;
+    };
     auto request = AppRequest();
     request.Number(2, bytes.size());
     request.Text(3, name);
     request.Text(4, digest);
     request.Text(6, "all");
     if (batchId) request.Number(9, batchId);
-    const Message upload(Call("Cloud.BeginHTTPUpload#1", request.Encode()));
+    Message upload;
+    try {
+        upload = Message(Call("Cloud.BeginHTTPUpload#1", request.Encode()));
+    } catch (const Error& error) {
+        // A duplicate is successful only when the expected bytes are already visible.
+        if (error.result != 29 || batchId) throw;
+        return verify();
+    }
     try {
         Transfer(L"PUT", upload, 3, 4, 5, 6, bytes);
     } catch (const Error&) {
@@ -461,7 +496,9 @@ bool Client::Write(const std::string& name, const uint8_t* data, size_t length, 
         abort.Number(2, AppId);
         abort.Text(3, digest);
         abort.Text(4, name);
-        Call("Cloud.CommitHTTPUpload#1", abort.Encode());
+        // An abort is cleanup; it must not replace the original transfer failure.
+        try { Call("Cloud.CommitHTTPUpload#1", abort.Encode()); }
+        catch (const Error&) {}
         throw;
     }
     Message commit;
@@ -469,13 +506,13 @@ bool Client::Write(const std::string& name, const uint8_t* data, size_t length, 
     commit.Number(2, AppId);
     commit.Text(3, digest);
     commit.Text(4, name);
-    const Message response(Call("Cloud.CommitHTTPUpload#1", commit.Encode()));
-    if (response.Number(1) != 1) throw Error("cloud_upload_not_committed");
-    if (!batchId) {
-        Bytes verified;
-        Read(name, verified);
-        if (verified != bytes) throw Error("cloud_upload_verification_failed");
+    try {
+        const Message response(Call("Cloud.CommitHTTPUpload#1", commit.Encode()));
+        if (response.Number(1) != 1) throw Error("cloud_upload_not_committed");
+    } catch (const Error& error) {
+        if (error.result != 29 || batchId) throw;
     }
+    if (!batchId) return verify();
     return true;
 }
 
@@ -530,7 +567,8 @@ bool Client::WriteGame(const std::string& name, const Bytes& bytes,
             Transfer(method, block, 1, 2, 3, 5, payload);
         }
     } catch (const Error&) {
-        commit(false);
+        try { commit(false); }
+        catch (const Error&) {}
         throw;
     }
     for (int attempt = 0; attempt < 3; ++attempt) {

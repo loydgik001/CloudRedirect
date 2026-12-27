@@ -78,6 +78,11 @@ def main() -> int:
                 output.write(value + "\n")
 
         def status(method: str) -> int:
+            once = steam / f"http_{method}_status_once.txt"
+            if once.exists():
+                code = int(once.read_text(encoding="utf-8").strip())
+                once.unlink()
+                return code
             control = steam / f"http_{method}_status.txt"
             return int(control.read_text(encoding="utf-8").strip()) if control.exists() else 200
 
@@ -148,6 +153,13 @@ def main() -> int:
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
+                disconnect = steam / "http_get_disconnect_once.txt"
+                if disconnect.exists():
+                    disconnect.unlink()
+                    self.wfile.write(data[:len(data) // 2])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    return
                 self.wfile.write(data)
 
         server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), CloudHandler))

@@ -5234,12 +5234,14 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
             // 给 Steam 引擎起步留出时间，避免开局过早查询失败
             for (int i = 0; i < 2 && !g_shuttingDown.load(); ++i)
                 std::this_thread::sleep_for(std::chrono::seconds(1));
-            for (int attempt = 0; attempt < 300 && !g_shuttingDown.load(); ++attempt) {
-                if (GetAccountId() != 0) break; // 已被网络包 / 宿主写入
+            // Caller kicks change the wake-up frequency, not the recovery window.
+            const ULONGLONG deadline = GetTickCount64() + 300'000;
+            while (!g_shuttingDown.load() && GetTickCount64() < deadline) {
+                if (PeekResolvedAccountId() != 0) break;
                 uint32_t accountId = ReadAccountIdViaSteamClientIpc();
                 if (accountId != 0) {
                     // 二次确认：期间可能已被网络包或宿主写入（同一账号，但避免无谓覆盖）
-                    if (GetAccountId() == 0 && !g_shuttingDown.load()) {
+                    if (PeekResolvedAccountId() == 0 && !g_shuttingDown.load()) {
                         SetAccountId(accountId);
                         HttpServer::SetAccountId(accountId);
                         LOG("[NS] Account id %u resolved via SteamClient IPC", accountId);
@@ -5253,6 +5255,8 @@ void Init(const std::string& steamPath, bool cloudSaveOnly, CR_NotifyFn notifyCa
                     Sleep(250);
                 }
             }
+            if (!g_shuttingDown.load() && PeekResolvedAccountId() == 0)
+                LOG("[NS] Steam account resolver timed out after 5 minutes");
             // 登录后做一次健康检查：让用户表解析路径尽早跑一遍并缓存新布局偏移，
             // 解析失败时由 FindCurrentUser 内部的一次性探测输出诊断。
             if (g_shuttingDown.load()) return;

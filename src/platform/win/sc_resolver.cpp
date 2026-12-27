@@ -522,17 +522,19 @@ static uintptr_t ResolveKvGetUint64(uintptr_t /*kvFindKeyAddr*/) {
 }
 
 // ── GetAppInfo, GetSection, ReadConfigU64 ─────────────────────────────
-// GetAppInfo has a distinctive prologue: mov r8d,[rcx+68h]; mov r9d,edx; cmp r8d,0FFFFFFFFh
-//   44 8B 41 68  44 8B CA  41 83 F8 FF
+// Match the lookup's root and node-array loads together; the shorter root
+// prefix also occurs inside an unrelated inlined tree lookup.
 static uintptr_t ResolveGetAppInfo() {
     static const uint8_t pat[] = {
-        0x44, 0x8B, 0x41, 0x68,       // mov r8d, [rcx+68h]
+        0x44, 0x8B, 0x41, 0x28,       // mov r8d, [rcx+28h]
         0x44, 0x8B, 0xCA,             // mov r9d, edx
         0x41, 0x83, 0xF8, 0xFF,       // cmp r8d, 0FFFFFFFFh
+        0x74, 0x00,                   // je (relative target varies)
+        0x4C, 0x8B, 0x59, 0x40,       // mov r11, [rcx+40h]
     };
-    static const char mask[] = "xxxxxxxxxxx";
+    static const char mask[] = "xxxxxxxxxxxx?xxxx";
 
-    uintptr_t result = SigScanner::FindPattern(pat, mask, 11);
+    uintptr_t result = SigScanner::FindPattern(pat, mask, sizeof(pat));
     if (result)
         LOG("[Resolver] GetAppInfo @ %p (RVA 0x%llX) via signature",
             (void*)result, (uint64_t)(result - SigScanner::GetImageBase()));

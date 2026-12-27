@@ -279,6 +279,15 @@ if(BUILD_TESTING)
     set_tests_properties(steam760_notification_tests PROPERTIES TIMEOUT 10)
 
     if(WIN32)
+        add_executable(sc_resolver_tests
+            test/sc_resolver_tests.cpp
+            src/platform/win/sc_resolver.cpp
+            src/platform/win/sig_scanner.cpp
+        )
+        target_include_directories(sc_resolver_tests PRIVATE src/common src/platform/win)
+        add_test(NAME sc_resolver_tests COMMAND sc_resolver_tests)
+        set_tests_properties(sc_resolver_tests PROPERTIES TIMEOUT 10)
+
         add_executable(cloud_rpc_backend_tests
             test/cloud_rpc_backend_tests.cpp
             src/providers/steam760_rpc_backend.cpp
