@@ -208,6 +208,15 @@ void Run(const fs::path& fixture, const fs::path& steam) {
           "game prefix 12 never includes 123");
     Check(gameFiles.ListSubfolders("123/") == std::vector<std::string>({"12", "123"}),
           "shared interface lists virtual game directories");
+    const auto prefixControl = control / L"inventory_prefix.txt";
+    Write(prefixControl, "st/12/");
+    Check(gameFiles.ListChecked("123/12", files, &complete) && complete && files.size() == 2 &&
+          files[0].path == "123/12/empty.sav" && files[1].path == gamePath,
+          "unindexed root and metadata files stay outside the first game prefix");
+    Write(prefixControl, "cr/123/0/");
+    Check(first.ListChecked("123/0/", files, &complete) && complete && files.size() == 1 &&
+          files[0].path == path, "only indexed metadata uses the first account prefix");
+    fs::remove(prefixControl);
     Check(gameFiles.Upload("123/12/large.bin", large.data(), large.size()) &&
           gameFiles.Download("123/12/large.bin", bytes) && bytes == large,
           "file payloads larger than former JSON limit use direct Cloud transport");

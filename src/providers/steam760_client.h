@@ -24,6 +24,11 @@ struct QuotaUsage {
     uint64_t maxBytes = 0;
 };
 
+struct GameUploadProgress {
+    const char* stage = "local";
+    int retries = 0;
+};
+
 class Error : public std::runtime_error {
 public:
     explicit Error(const std::string& message, int32_t result = 2, bool retryable = false)
@@ -50,7 +55,8 @@ public:
     bool Write(const std::string& name, const uint8_t* data, size_t length,
                uint64_t batchId = 0);
     bool WriteGame(const std::string& name, const std::vector<uint8_t>& bytes,
-                   uint64_t timestamp, uint32_t platforms, uint64_t batchId);
+                   uint64_t timestamp, uint32_t platforms, uint64_t batchId,
+                   GameUploadProgress& progress);
     bool Delete(const std::string& name, uint64_t batchId = 0);
 
 private:

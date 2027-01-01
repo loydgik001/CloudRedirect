@@ -404,7 +404,7 @@ bool Client::List(std::vector<File>& files) {
         if (entry.Number(5) != 0) continue; // Forgotten and explicitly deleted files.
         auto name = entry.Text(1);
         const auto index = entry.Number(7);
-        if (!prefixes.empty()) {
+        if (!prefixes.empty() && entry.Has(7)) {
             if (index >= prefixes.size()) throw Error("invalid_cloud_path_prefix");
             name = prefixes[static_cast<size_t>(index)] + name;
         } else if (index) throw Error("invalid_cloud_path_prefix");
@@ -517,7 +517,8 @@ bool Client::Write(const std::string& name, const uint8_t* data, size_t length, 
 }
 
 bool Client::WriteGame(const std::string& name, const Bytes& bytes,
-                       uint64_t timestamp, uint32_t platforms, uint64_t batchId) {
+                       uint64_t timestamp, uint32_t platforms, uint64_t batchId,
+                       GameUploadProgress& progress) {
     const auto sha = Sha1(bytes);
     auto request = AppRequest();
     request.Number(2, bytes.size());
@@ -528,6 +529,7 @@ bool Client::WriteGame(const std::string& name, const Bytes& bytes,
     request.Number(7, platforms);
     request.Number(10, 0); // The local save is not encrypted.
     if (batchId) request.Number(13, batchId);
+    progress.stage = "ClientBeginFileUpload";
     const Message upload(Call("Cloud.ClientBeginFileUpload#1", request.Encode()));
     const auto commit = [&](bool succeeded) {
         Message message;
@@ -537,6 +539,7 @@ bool Client::WriteGame(const std::string& name, const Bytes& bytes,
         message.Text(4, name);
         return Message(Call("Cloud.ClientCommitFileUpload#1", message.Encode()));
     };
+    progress.stage = "HTTP";
     try {
         if (upload.Number(1)) throw Error("unsupported_cloud_encryption");
         for (const auto& field : upload.fields) {
@@ -571,7 +574,9 @@ bool Client::WriteGame(const std::string& name, const Bytes& bytes,
         catch (const Error&) {}
         throw;
     }
+    progress.stage = "ClientCommitFileUpload";
     for (int attempt = 0; attempt < 3; ++attempt) {
+        progress.retries = attempt;
         try {
             if (commit(true).Number(1) == 1) return true;
             if (attempt == 2) break;

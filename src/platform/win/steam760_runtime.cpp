@@ -1,5 +1,6 @@
 #include "steam760_runtime.h"
 
+#include "cloud_rpc_utils.h"
 #include "coop_yield.h"
 #include <Windows.h>
 #include <bcrypt.h>
@@ -302,6 +303,12 @@ void RecordFileOutcome(const AppKey& key, uint64_t id, const std::string& name, 
     } else found->second.failures.insert(name);
 }
 
+void LogBatchRequest(uint32_t appId, const std::vector<PB::Field>& fields) {
+    const auto batch = CloudRpcUtils::ParseCompleteBatchRequest(fields);
+    LOG("[Steam760] Batch completion app=%u batch=%llu batch_eresult=%u%s", appId,
+        static_cast<unsigned long long>(batch.batchId), batch.result, batch.hasResult ? "" : " (default)");
+}
+
 bool ValidateBatchCompletion(const AppKey& key, const std::vector<PB::Field>& fields,
                              bool requireUploadsSettled = true) {
     const auto requested = Number(fields, 2);
@@ -437,6 +444,8 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
                 uploads.erase(found);
         }
     } cleanup{commit, pending.transferHandle};
+    const auto started = std::chrono::steady_clock::now();
+    Steam760Native::GameUploadProgress progress;
     bool committed = false;
     try {
         Bytes bytes;
@@ -449,12 +458,15 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
         // until that commit succeeds, a new begin replaces it, or the batch ends.
         cleanup.retain = true;
         committed = client.WriteGame(NativeName(appId, name), bytes, pending.timestamp,
-                                     pending.platforms, pending.state.batchId);
+                                     pending.platforms, pending.state.batchId, progress);
         cleanup.retain = !committed;
     } catch (const Steam760Native::Error& error) {
-        LOG("[Steam760] Upload failed app=%u file=%s batch=%llu: %s (eresult=%d)",
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        LOG("[Steam760] Upload failed app=%u file=%s batch=%llu: %s (eresult=%d) "
+            "stage=%s retries=%d elapsed_ms=%lld file_committed=0",
             appId, name.c_str(), static_cast<unsigned long long>(pending.state.batchId),
-            error.what(), error.result);
+            error.what(), error.result, progress.stage, progress.retries,
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()));
         RecordFileOutcome({account, appId}, pending.state.batchId, name, false);
         throw;
     } catch (...) {
@@ -462,11 +474,12 @@ RpcResult CommitUpload(Steam760Native::Client& client, const UploadCommit& commi
         throw;
     }
     RecordFileOutcome({account, appId}, pending.state.batchId, name, committed);
-    LOG("[Steam760] File commit app=%u batch=%llu succeeded=%d", appId,
-        static_cast<unsigned long long>(pending.state.batchId), committed ? 1 : 0);
+    const int32_t result = committed ? CloudIntercept::kEResultOK : CloudIntercept::kEResultFail;
+    LOG("[Steam760] File commit app=%u batch=%llu succeeded=%d eresult=%d retries=%d", appId,
+        static_cast<unsigned long long>(pending.state.batchId), committed ? 1 : 0, result, progress.retries);
     PB::Writer response;
     response.WriteVarint(1, committed);
-    return response;
+    return RpcResult(std::move(response), result);
 }
 
 RpcResult RestoreResponse(std::string_view method, uint32_t appId, const Bytes& response) {
@@ -589,8 +602,6 @@ RpcResult Run(const CloudRpc::Context& context, const std::string& method,
     const bool completeBatch = method == CloudIntercept::RPC_COMPLETE_BATCH ||
                                method == "Cloud.CompleteAppUploadBatch#1";
     if (completeBatch) {
-        LOG("[Steam760] Batch completion app=%u batch=%llu: settling local uploads", appId,
-            static_cast<unsigned long long>(Number(fields, 2)));
         if (method == CloudIntercept::RPC_COMPLETE_BATCH) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
             while (!ValidateBatchCompletion(key, fields, false)) {
@@ -647,10 +658,12 @@ void Configure(CloudRpc::Context context) {
 int32_t ValidateCompletion(uint32_t appId, uint32_t accountId,
                           const std::vector<PB::Field>& fields) {
     try {
+        LogBatchRequest(appId, fields);
         ValidateBatchCompletion({accountId, appId}, fields);
         return CloudIntercept::kEResultOK;
     } catch (const Steam760Native::Error& error) {
-        LOG("[Steam760] Completion notification app=%u rejected: %s", appId, error.what());
+        LOG("[Steam760] Completion notification app=%u rejected: %s (eresult=%d)",
+            appId, error.what(), error.result);
         return error.result;
     }
 }
@@ -682,8 +695,11 @@ std::optional<RpcResult> Handle(const char* method, uint32_t appId, uint32_t acc
         return std::nullopt;
     }
     if (candidate.status == Steam760::RewriteStatus::Invalid)
-        return RpcResult(PB::Writer(), 8);
+        return FailureResponse(name, 8);
     if (candidate.originalAppId != appId) return std::nullopt;
+
+    if (name == CloudIntercept::RPC_COMPLETE_BATCH || name == "Cloud.CompleteAppUploadBatch#1")
+        LogBatchRequest(appId, fields);
 
     std::optional<UploadCommit> commit;
     if (IsCommitMethod(name)) {
@@ -703,16 +719,19 @@ std::optional<RpcResult> Handle(const char* method, uint32_t appId, uint32_t acc
                 try {
                     return Run(*context, name, appId, accountId, request, rewritten, current, commit);
                 } catch (const Steam760Native::Error& error) {
-                    LOG("[Steam760] Active %s app=%u failed: %s", name.c_str(), appId, error.what());
-                    return RpcResult(PB::Writer(), error.result);
+                    LOG("[Steam760] Active %s app=%u failed: %s (eresult=%d)",
+                        name.c_str(), appId, error.what(), error.result);
+                    return FailureResponse(name, error.result);
                 } catch (const std::exception& error) {
-                    LOG("[Steam760] Active %s app=%u failed: %s", name.c_str(), appId, error.what());
-                    return RpcResult(PB::Writer(), CloudIntercept::kEResultFail);
+                    LOG("[Steam760] Active %s app=%u failed: %s (eresult=%d)",
+                        name.c_str(), appId, error.what(), CloudIntercept::kEResultFail);
+                    return FailureResponse(name, CloudIntercept::kEResultFail);
                 }
             }));
     } catch (const std::exception& error) {
-        LOG("[Steam760] Active %s app=%u worker start failed: %s", method, appId, error.what());
-        return RpcResult(PB::Writer(), CloudIntercept::kEResultFail);
+        LOG("[Steam760] Active %s app=%u worker start failed: %s (eresult=%d)",
+            method, appId, error.what(), CloudIntercept::kEResultFail);
+        return FailureResponse(name, CloudIntercept::kEResultFail);
     }
     CoopYield::PumpUntil([future] {
         return future->wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;

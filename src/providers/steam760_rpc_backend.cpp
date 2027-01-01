@@ -41,8 +41,14 @@ public:
 
         const auto result = Active(call, access);
         if (!result) return original(call.flags);
-        return access.writeResponse(*result, call.responseBody, call.responseHeader,
-                                    call.flags, call.wrapper);
+        if (!access.writeResponse(*result, call.responseBody, call.responseHeader,
+                                  call.flags, call.wrapper)) return false;
+        // The blocking batch reply is empty. Without a status channel the
+        // transport return value is the caller's only indication of failure.
+        if (!call.flags && !call.responseHeader &&
+            std::string_view(call.method) == CloudIntercept::RPC_COMPLETE_BATCH)
+            return result->eresult == CloudIntercept::kEResultOK;
+        return true;
     }
 
     bool Notification(const NativeCall& call, const NativeAccess& access,
@@ -88,7 +94,7 @@ private:
         if (call.requestHeader) {
             Bytes headerBytes;
             if (!access.serialize(call.requestHeader, headerBytes))
-                return CloudIntercept::RpcResult(PB::Writer(), CloudIntercept::kEResultFail);
+                return Steam760Runtime::FailureResponse(call.method, CloudIntercept::kEResultFail);
             const auto fields = PB::Parse(headerBytes.data(), headerBytes.size());
             if (const auto* sid = PB::FindField(fields, kHeaderSteamId))
                 account = static_cast<uint32_t>(sid->varintVal);

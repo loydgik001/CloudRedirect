@@ -185,13 +185,13 @@ bool RewriteChangelist(uint32_t appId, const std::vector<Field>& fields,
             return false;
         const auto* name = Last(file, 1);
         const auto* index = Last(file, 7);
-        const uint64_t prefixIndex = index ? index->integer : 0;
         if (!name) return false;
         std::string fullName;
-        if (!originalPrefixes.empty()) {
-            if (prefixIndex >= originalPrefixes.size()) return false;
-            fullName = originalPrefixes[static_cast<size_t>(prefixIndex)];
-        } else if (index && prefixIndex != 0) {
+        // An unindexed name stands alone. Only an explicit zero selects the first prefix.
+        if (index && !originalPrefixes.empty()) {
+            if (index->integer >= originalPrefixes.size()) return false;
+            fullName = originalPrefixes[static_cast<size_t>(index->integer)];
+        } else if (index && index->integer != 0) {
             return false;
         }
         fullName += String(name->value);

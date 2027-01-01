@@ -259,12 +259,19 @@ uint64_t SendMethod(void*, const char* method, const void* input,
         Number(output, 4, 20'000'000'000ULL);
     } else if (name == "Cloud.GetAppFileChangelist#1") {
         Number(output, 1, 123);
+        const auto prefix = Control("inventory_prefix.txt");
+        if (!prefix.empty()) Bytes(output, 4, prefix);
         for (const auto& path : RemoteFiles()) {
             const auto utf8 = fs::relative(path, Root()).generic_u8string();
-            std::string file;
-            Bytes(file, 1, {reinterpret_cast<const char*>(utf8.data()), utf8.size()});
-            Bytes(file, 2, Sha1(path));
             const std::string filename(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+            std::string file;
+            if (!prefix.empty() && filename.starts_with(prefix)) {
+                Bytes(file, 1, filename.substr(prefix.size()));
+                Number(file, 7, 0);
+            } else {
+                Bytes(file, 1, filename);
+            }
+            Bytes(file, 2, Sha1(path));
             Number(file, 3, remoteTimestamps.contains(filename) ? remoteTimestamps.at(filename) : 1700000000);
             if (fs::file_size(path)) Number(file, 4, fs::file_size(path));
             Number(file, 5, 0);

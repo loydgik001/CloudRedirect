@@ -263,6 +263,41 @@ void ActiveDispatchAndHeaderAccount() {
     unreadableObject = nullptr;
 }
 
+void FailedUploadReplies() {
+    uint32_t account = 123, managed = Game;
+    const auto backend = CloudRpc::CreateBackend("steam760", Context(account, managed));
+    PB::Writer commit, batch = AppRequest(Game);
+    commit.WriteVarint(1, 1);
+    commit.WriteVarint(2, Game);
+    commit.WriteString(3, std::string(20, 's'));
+    commit.WriteString(4, "slot.sav");
+    batch.WriteVarint(2, 77);
+    batch.WriteVarint(3, 1);
+    const auto unexpectedForward = [](int*) -> bool {
+        throw std::runtime_error("private upload failures must not fall through");
+    };
+    for (const auto* method : {CloudIntercept::RPC_COMMIT_UPLOAD, CloudIntercept::RPC_COMPLETE_BATCH}) {
+        const bool file = std::string_view(method) == CloudIntercept::RPC_COMMIT_UPLOAD;
+        Bytes request = file ? commit.Data() : batch.Data();
+        const Bytes failureBody = file ? Bytes{0x08, 0x00} : Bytes{};
+        activeResult = file ? 5 : 2;
+        Bytes response, header;
+        int flags[] = {static_cast<int>(Game), 0, 0, 1, 0};
+        Check(backend->Request({method, &request, &response, nullptr, nullptr, flags}, access,
+                               unexpectedForward) && flags[3] == activeResult && response == failureBody,
+              "direct response carries the failed upload result in flags");
+        Check(backend->Request({method, &request, &response, nullptr, &header, nullptr, true},
+                               access, unexpectedForward) && Number(header, 13) == activeResult &&
+              response == failureBody, "wrapper response carries the failed upload result in its header");
+
+        response = {0x08, 0x01};
+        const bool sent = backend->Request({method, &request, &response}, access, unexpectedForward);
+        Check(response == failureBody, "a failed direct upload replaces any stale success body");
+        Check(sent == file, "a failed empty batch response without status flags must signal failure");
+    }
+    activeResult = 1;
+}
+
 void NonblockingCompletionAndRetry() {
     uint32_t account = 123, managed = Game;
     const auto backend = CloudRpc::CreateBackend("steam760", Context(account, managed));
@@ -360,6 +395,7 @@ std::optional<CloudIntercept::RpcResult> Handle(const char* method, uint32_t app
     activeApp = app;
     activeAccount = account;
     activeBody = CopyFields(fields);
+    if (activeResult != CloudIntercept::kEResultOK) return FailureResponse(method, activeResult);
     PB::Writer response;
     response.WriteVarint(1, 1);
     return CloudIntercept::RpcResult(std::move(response), activeResult);
@@ -387,6 +423,7 @@ int main() {
         NullFlagsAndPassthrough();
         ServerQueryErrorsSurvive();
         ActiveDispatchAndHeaderAccount();
+        FailedUploadReplies();
         NonblockingCompletionAndRetry();
         DirectNotificationAndNestedQuery();
         std::printf("Cloud RPC backend passed (%d checks).\n", checks);

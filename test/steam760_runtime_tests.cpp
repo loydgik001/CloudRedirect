@@ -149,11 +149,12 @@ std::vector<uint8_t> Http(const wchar_t* method, const std::string& host,
     return bytes;
 }
 
-uint64_t BeginBatch(const std::string& name) {
+uint64_t BeginBatch(const std::string& name, const std::string& secondFile = {}) {
     PB::Writer request;
     request.WriteVarint(1, 12);
     request.WriteString(2, "runtime-test");
     request.WriteString(3, name);
+    if (!secondFile.empty()) request.WriteString(3, secondFile);
     const auto result = Call(CloudIntercept::RPC_BEGIN_BATCH, request);
     Check(result.eresult == 1, "server batch begins");
     const auto id = Number(result.body, 1);
@@ -340,6 +341,52 @@ void CancelDuringCommitKeepsNewUpload() {
           "new upload publishes its own payload after the cancelled commit returns");
 }
 
+void CheckFailedCommit(const CloudIntercept::RpcResult& result, int32_t expectedError) {
+    Check(result.eresult == expectedError, "failed commit preserves its original EResult");
+    const auto& bytes = result.body.Data();
+    const auto fields = PB::Parse(bytes.data(), bytes.size());
+    const auto* committed = PB::FindField(fields, 1);
+    Check(committed && committed->wireType == PB::Varint && committed->varintVal == 0,
+          "failed commit explicitly returns file_committed=false");
+}
+
+void FailedCommitKeepsBatchUnpublished() {
+    const std::string name = "slot.sav";
+    const auto remote = Environment(L"FL_CLOUD760_STORAGE_ROOT") / L"st/12";
+    const auto trace = Environment(L"FL_CLOUD760_CONTROL_ROOT") / L"trace.txt";
+    const std::vector<uint8_t> oldSave{1, 2, 3}, newSave{4, 5, 6};
+    const auto first = BeginBatch(name);
+    Check(Upload(name, oldSave, first).eresult == 1 && Complete(first).eresult == 1,
+          "previous save is published");
+
+    const auto batch = BeginBatch(name, "settings.ini");
+    Check(Upload("settings.ini", {7}, batch).eresult == 1, "another file commits in the same batch");
+    const auto commit = StageUpload(name, newSave, batch);
+    Control("fail_method.txt", CloudIntercept::RPC_BEGIN_UPLOAD);
+    CheckFailedCommit(Call(CloudIntercept::RPC_COMMIT_UPLOAD, commit), 2);
+    Control("fail_method.txt", "");
+    Control("http_put_status_once.txt", "503");
+    CheckFailedCommit(Call(CloudIntercept::RPC_COMMIT_UPLOAD, commit), 2);
+
+    const auto before = Read(trace);
+    Control("fail_method.txt", CloudIntercept::RPC_COMMIT_UPLOAD);
+    const auto result = Call(CloudIntercept::RPC_COMMIT_UPLOAD, commit);
+    Control("fail_method.txt", "");
+    const auto after = Read(trace);
+    Check(Occurrences(after, "Cloud.ClientCommitFileUpload#1\n") -
+              Occurrences(before, "Cloud.ClientCommitFileUpload#1\n") == 3 &&
+          Occurrences(after, "HTTP PUT ") - Occurrences(before, "HTTP PUT ") == 1,
+          "persistent failure exhausts commit retries without resending the payload");
+    CheckFailedCommit(result, 2);
+    Check(Complete(batch).eresult != 1 && !NotifyComplete(batch),
+          "one failed save blocks both completion paths for the whole batch");
+    Check(Read(remote / name) == oldSave && !fs::exists(remote / "settings.ini"),
+          "a failed batch cannot publish partial changes");
+    Check(Call(CloudIntercept::RPC_COMMIT_UPLOAD, commit).eresult == 1 && Complete(batch).eresult == 1 &&
+          Read(remote / name) == newSave && Read(remote / "settings.ini") == std::vector<uint8_t>{7},
+          "retry of the failed file publishes the complete batch");
+}
+
 void BlockingCompletionWaitsForFailedCommit() {
     const std::string name = "blocking-failed-commit.sav";
     const std::vector<uint8_t> bytes{4, 5, 6};
@@ -465,7 +512,7 @@ int wmain(int argc, wchar_t** argv) {
         Check(result.eresult == 1 && Number(result.body, 1) == 1, "core confirms successful remote file commit");
         Check(!fs::exists(destination), "server batch hides file until completion");
         Control("fail_method.txt", CloudIntercept::RPC_COMPLETE_BATCH);
-        Check(Complete(batch).eresult != 1, "server completion failure reaches game");
+        Check(Complete(batch).eresult == 2, "server completion failure reaches game with original EResult");
         Check(!fs::exists(destination), "failed completion leaves remote unpublished");
         Control("fail_method.txt", "");
         Check(!NotifyComplete(batch, false), "rejected notification retains batch state");
@@ -499,8 +546,8 @@ int wmain(int argc, wchar_t** argv) {
         const auto repeatedCommitBatch = BeginBatch("same-commit-retry.sav");
         const auto repeatedCommit = StageUpload("same-commit-retry.sav", bytes, repeatedCommitBatch);
         Control("commit_fail_once.txt", "5");
-        Check(Call(CloudIntercept::RPC_COMMIT_UPLOAD, repeatedCommit).eresult == 5 &&
-              !fs::exists(remote / L"st/12/same-commit-retry.sav"),
+        CheckFailedCommit(Call(CloudIntercept::RPC_COMMIT_UPLOAD, repeatedCommit), 5);
+        Check(!fs::exists(remote / L"st/12/same-commit-retry.sav"),
               "failed private commit leaves its payload unpublished");
         const auto retriedCommit = Dispatch(CloudIntercept::RPC_COMMIT_UPLOAD, repeatedCommit);
         Check(retriedCommit.has_value() && retriedCommit->eresult == 1 &&
@@ -570,8 +617,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto failedBatch = BeginBatch(name);
         Control("commit_false.txt", "1");
         result = Upload(name, bytes, failedBatch);
-        Check(result.eresult != 1 || Number(result.body, 1) == 0,
-              "server rejected commit cannot report successful game upload");
+        CheckFailedCommit(result, 2);
         Check(Complete(failedBatch).eresult != 1, "failed upload prevents successful completion");
         Check(!NotifyComplete(failedBatch), "failed upload also prevents completion notification");
         Control("commit_false.txt", "");
@@ -581,7 +627,7 @@ int wmain(int argc, wchar_t** argv) {
 
         const auto corruptBatch = BeginBatch(name);
         result = Upload(name, bytes, corruptBatch, true);
-        Check(result.eresult != 1, "raw size and SHA mismatch blocks upload");
+        CheckFailedCommit(result, 2);
         Check(Complete(corruptBatch).eresult != 1, "corrupt upload blocks completion");
         result = Upload(name, bytes, corruptBatch);
         Check(result.eresult == 1, "corrupt local payload can be retried");
@@ -617,6 +663,7 @@ int wmain(int argc, wchar_t** argv) {
               Complete(afterNotificationAbort).eresult == 1,
               "new upload works after notification abort cleanup");
 
+        FailedCommitKeepsBatchUnpublished();
         BlockingCompletionWaitsForFailedCommit();
 
         Control("account.txt", "124");

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -200,7 +201,7 @@ void SingularAppIdUsesLastValue() {
     Check(Text(fields, 2) == "st/264710/slot.sav", "last AppID chooses the filename namespace");
 }
 
-PB::Writer File(std::string_view name, uint32_t prefixIndex, uint32_t persist = 0) {
+PB::Writer File(std::string_view name, std::optional<uint32_t> prefixIndex, uint32_t persist = 0) {
     PB::Writer file;
     file.WriteString(1, name);
     file.WriteString(2, "twenty-byte-sha1-hash");
@@ -208,7 +209,7 @@ PB::Writer File(std::string_view name, uint32_t prefixIndex, uint32_t persist = 
     file.WriteVarint(4, 4096);
     file.WriteVarint(5, persist);
     file.WriteVarint(6, 0xffffffff);
-    file.WriteVarint(7, prefixIndex);
+    if (prefixIndex) file.WriteVarint(7, *prefixIndex);
     file.WriteVarint(8, 0);
     file.WriteFixed32(90, 0xaabbccdd);
     return file;
@@ -224,6 +225,11 @@ void ChangelistNamespacesAndRootTokens() {
     reply.WriteSubmessage(2, File("st/2647100/remote/sibling.sav", 2));
     reply.WriteSubmessage(2, File("760/screenshots/image.jpg", 2));
     reply.WriteSubmessage(2, File("legacy-unscoped.sav", 2));
+    reply.WriteSubmessage(2, File("INSIDE.sav", std::nullopt));
+    reply.WriteSubmessage(2, File("savegame.txt", std::nullopt));
+    reply.WriteSubmessage(2, File("cr/123/0/stats.json", std::nullopt));
+    reply.WriteSubmessage(2, File("st/999/other.sav", std::nullopt));
+    reply.WriteSubmessage(2, File("st/264710/remote/removed.sav", std::nullopt, 2));
     reply.WriteVarint(3, 1);
     reply.WriteString(4, "st/264710/%WinMyDocuments%/Subnautica/");
     reply.WriteString(4, "st/999/");
@@ -237,7 +243,7 @@ void ChangelistNamespacesAndRootTokens() {
     Check(Steam760::RewriteResponse("Cloud.GetAppFileChangelist#1", kGame, reply.Data(), out),
           "namespace changelist adapts");
     const auto fields = Parse(out);
-    Check(Count(fields, 2) == 3, "other game, screenshot and unscoped rows filtered");
+    Check(Count(fields, 2) == 4, "unindexed files cannot inherit the first game's directory");
     Check(Integer(fields, 1) == 9001 && Integer(fields, 3) == 1 && Integer(fields, 6) == 600,
           "shared change number, delta and build high water mark retained");
     Check(Text(fields, 5) == "desktop" && Integer(fields, 91) == 0x1122334455667788ULL,
@@ -260,10 +266,12 @@ void ChangelistNamespacesAndRootTokens() {
           "full filename is split into matching prefix/leaf");
     Check(Text(files[2], 1) == "third.sav" && Integer(files[2], 7) == 2,
           "namespace split across original prefix/leaf is handled");
+    Check(Text(files[3], 1) == "removed.sav" && Integer(files[3], 7) == 2 && Integer(files[3], 5) == 2,
+          "an unindexed full path keeps its own directory and deletion marker");
 
     Bytes second;
     Check(Steam760::RewriteResponse("Cloud.GetAppFileChangelist#1", 999, reply.Data(), second) &&
-          Count(Parse(second), 2) == 1,
+          Count(Parse(second), 2) == 2,
           "a separate game can consume the same server response without sharing files");
     Bytes empty;
     Check(Steam760::RewriteResponse("Cloud.GetAppFileChangelist#1", 888, reply.Data(), empty) &&
